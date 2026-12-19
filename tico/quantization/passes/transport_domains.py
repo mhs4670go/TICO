@@ -42,7 +42,9 @@ from tico.utils.mx.dtypes import (
     mx_dtype_from_elem_format,
     normalize_mx_axis,
 )
-from tico.utils.utils import get_quant_dtype, quant_min_max, quant_storage_dtype
+from tico.utils.utils import get_quant_dtype, quant_min_max
+
+TRANSPORT_REQUANTIZE = "_transport_requantize"
 
 _UNARY_TRANSPORTS = frozenset(
     {
@@ -117,6 +119,29 @@ def can_represent_domain(source: QuantParam, target: QuantParam) -> bool:
     )
 
 
+def circle_quantize(
+    input: torch.Tensor,
+    scale: float,
+    zero_point: int,
+    quant_min: int,
+    quant_max: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Evaluate a generated Circle adapter with FLOAT32 ties away from zero."""
+    scaled = input.float() / scale
+    rounded = scaled.trunc() + scaled.sign() * (scaled.frac().abs() >= 0.5)
+    return (rounded + zero_point).clamp(quant_min, quant_max).to(dtype)
+
+
+def circle_codes(values: torch.Tensor, domain: QuantParam) -> torch.Tensor:
+    """Keep codes in FLOAT32 for range proofs and overflow-free dequantization."""
+    assert domain.scale and domain.zero_point
+    low, high = quant_min_max(domain.dtype)
+    return circle_quantize(
+        values, domain.scale[0], domain.zero_point[0], low, high, torch.float32
+    )
+
+
 def can_represent_literal(value: torch.Tensor, target: QuantParam) -> bool:
     """Check the actual constant encoding, including rounding and saturation."""
     if (
@@ -126,17 +151,8 @@ def can_represent_literal(value: torch.Tensor, target: QuantParam) -> bool:
         or not target.zero_point
     ):
         return False
-    args = (
-        float(target.scale[0]),
-        target.zero_point[0],
-        *quant_min_max(target.dtype),
-        quant_storage_dtype(target.dtype),
-    )
-    # Use the same kernel as constant materialization. Only the new codes
-    # belong to the quantized connection, never the shared float buffer.
-    ops = torch.ops.quantized_decomposed
-    codes = ops.quantize_per_tensor.default(value.detach(), *args)
-    return torch.equal(ops.dequantize_per_tensor.default(codes, *args), value)
+    codes = circle_codes(value.detach(), target)
+    return torch.equal((codes - target.zero_point[0]) * target.scale[0], value)
 
 
 def constant_tensors(
@@ -387,7 +403,12 @@ def map_transport_domain(
     return copy.deepcopy(qparam)
 
 
-def validate_quantize(node: torch.fx.Node) -> None:
+def validate_quantize(
+    node: torch.fx.Node,
+    *,
+    destination: QuantParam | None = None,
+    preserve_clipping: bool = False,
+) -> None:
     """Prove marker arguments before erasure and final destination consistency."""
     schema = getattr(node.target, "_schema", None)
     name = getattr(schema, "name", "")
@@ -398,7 +419,7 @@ def validate_quantize(node: torch.fx.Node) -> None:
         "circle_custom::quantize_mx",
     }:
         return
-    qparam = node.meta.get(QPARAM_KEY)
+    qparam = destination if destination is not None else node.meta.get(QPARAM_KEY)
     if qparam is None:
         raise _unsupported(node, "Quantize has no destination storage domain")
     _validate_qparam(qparam, node)
@@ -437,6 +458,7 @@ def validate_quantize(node: torch.fx.Node) -> None:
         if (
             logical_dtype == "int16"
             and minimum == -32767
+            and not preserve_clipping
             and not node.meta.get("_preserve_affine_clipping")
             and not (
                 isinstance(source, torch.fx.Node)

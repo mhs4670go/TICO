@@ -22,7 +22,9 @@ import torch
 
 from tico.passes.const_prop_pass import ConstPropPass
 from tico.quantization.passes.transport_domains import (
+    circle_quantize,
     constant_tensors,
+    TRANSPORT_REQUANTIZE,
     validate_quantize,
 )
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
@@ -528,6 +530,9 @@ class QParamSafeConstPropPass(ConstPropPass):
         super().__init__(
             fold_filter=_is_qparam_safe_const_prop_node,
             folded_node_callback=_preserve_qparam_for_folded_node,
+            quantize_evaluator=lambda node: (
+                circle_quantize if node.meta.get(TRANSPORT_REQUANTIZE) else None
+            ),
         )
 
     def call(self, exported_program):

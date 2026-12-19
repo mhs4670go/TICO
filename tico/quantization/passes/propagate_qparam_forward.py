@@ -24,13 +24,13 @@ from torch.export import ExportedProgram
 from tico.passes import ops
 from tico.quantization.passes.legalize_quantized_clamp import resolve_clamp_qparam
 from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
-from tico.serialize.quant_param import QPARAM_KEY
+from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils import logging
 from tico.utils.errors import NotYetSupportedError
 from tico.utils.mx.dtypes import is_mx_dtype
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
-from tico.utils.validate_args_kwargs import ClampArgs, NegArgs
+from tico.utils.validate_args_kwargs import ClampArgs
 
 _QPARAM_FALLBACK_UNARY_SCHEMA_NAMES = frozenset({"circle_custom::maxpool2d"})
 
@@ -57,34 +57,40 @@ def propagate_arithmetic_domain(node: torch.fx.Node) -> bool:
     if node.target in ops.aten.clamp:
         args = ClampArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
         return resolve_clamp_qparam(node, args.input) is not None
-    if _is_qparam_fallback_unary_target(node.target):
-        source = node.args[0]
-        if not isinstance(source, torch.fx.Node):
-            return False
-    elif node.target == torch.ops.aten.neg.default:
-        source = NegArgs(*node.args, **node.kwargs).input  # type: ignore[arg-type]
-        if QPARAM_KEY not in source.meta or source.meta[QPARAM_KEY].dtype != "int16":
-            return False
-    else:
+    if not node.all_input_nodes:
         return False
-    # A preserved CPU float tensor owns no integer quantization grid.
-    if (
-        source.meta.get(FLOAT_EMBEDDING)
-        or node.meta.get(FLOAT_EMBEDDING)
-        or QPARAM_KEY not in source.meta
-    ):
+    source = node.all_input_nodes[0]
+    source_domain = arithmetic_fallback(node, source, source.meta.get(QPARAM_KEY))
+    if source_domain is None:
         return False
-    source_domain = source.meta[QPARAM_KEY]
-    if is_mx_dtype(source_domain.dtype):
-        raise NotYetSupportedError(
-            f"Cannot infer an MX output domain for arithmetic fallback "
-            f"{node.name} ({node.target}); an explicit output quantizer is required."
-        )
     node.meta[QPARAM_KEY] = copy.deepcopy(source_domain)
     logging.getLogger(__name__).debug(
         f"{source.name}'s quantparam is propagated to {node.name}."
     )
     return True
+
+
+def arithmetic_fallback(
+    node: torch.fx.Node, source: torch.fx.Node, source_domain: QuantParam | None
+) -> QuantParam | None:
+    """Read the arithmetic fallback using either planned or live input storage."""
+    if (
+        source_domain is None
+        or node.meta.get(FLOAT_EMBEDDING)
+        or source.meta.get(FLOAT_EMBEDDING)
+    ):
+        return None
+    if node.target == torch.ops.aten.neg.default:
+        if source_domain.dtype != "int16":
+            return None
+    elif not _is_qparam_fallback_unary_target(node.target):
+        return None
+    if is_mx_dtype(source_domain.dtype):
+        raise NotYetSupportedError(
+            f"Cannot infer an MX output domain for arithmetic fallback "
+            f"{node.name} ({node.target}); an explicit output quantizer is required."
+        )
+    return source_domain
 
 
 @trace_graph_diff_on_pass

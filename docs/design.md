@@ -434,11 +434,29 @@ Quantize observes the same codes and cannot anchor a floating Clamp.
 A storage grid alone cannot identify the rounding performed by a quantizer.
 Per-tensor fake quantization takes the reciprocal of the FLOAT32 scale, while
 an explicit decomposed Quantize takes the reciprocal of the Python scalar.
-`DecomposeFakeQuantize` records the origin on the generated Quantize in FX
-custom metadata. The resolver carries that distinction through layouts.
+Both scalar and tensor-qparam decomposition passes record fake-quant origin
+on the generated Quantize in FX custom metadata, including enabled cachemask
+sites. The resolver carries that distinction through layouts.
 Clamp analysis and bound encoding use the same rule for each request. Two
 requests can share a Clamp when the observed codes agree. Otherwise the paths
 split before Clamp, even when the dtype, scale and zero point match.
+
+The original quantizer determines the codes for clipped endpoints. Interior
+values converted by a generated Circle QUANTIZE use FLOAT32 division and
+round ties away from zero, which can differ from PyTorch eager rounding.
+Folding a generated transport adapter uses that same Circle rule. Evaluating
+an original constant Quantize still runs the Torch operation. Their cache
+entries are separate even when the input and qparams coincide.
+
+For internal correctness tests, `ResolveTransportDomains(basic_plan=True)`
+plans static per-tensor affine Clamp and Concat paths independently per
+observer. It collects anchors and requests in `transport_analysis.py`, then
+checks raw uses, mapped domains, clipping and edge conversions in
+`basic_transport_plan.py` before applying any FX changes. A lossless Concat
+can pass on narrower reachable ranges only with a grid proof for every
+operand. Consecutive scalar Clamps compose their bounds before rounding.
+The same resolver instance handles restarts and final refresh. The public
+conversion path retains its existing sharing policy.
 
 MXINT8 has a block scale, so the affine lattice proof does not apply. A single
 direct affine Q/DQ output can still specify the Clamp domain when there is no

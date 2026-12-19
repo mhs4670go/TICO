@@ -17,6 +17,7 @@ import unittest
 import torch
 from tico.passes.convert_layout_op_to_reshape import ConvertLayoutOpToReshape
 from tico.quantization.passes.qparam_safe_const_prop import QParamSafeConstPropPass
+from tico.quantization.passes.transport_domains import TRANSPORT_REQUANTIZE
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from torch._export.utils import is_buffer
 from torch.export import ExportedProgram
@@ -119,6 +120,37 @@ class PerChannelReshapeModule(torch.nn.Module):
 
 class QParamSafeConstPropPassTest(unittest.TestCase):
     """Unit tests for qparam-safe constant propagation."""
+
+    def test_generated_quantize_has_distinct_rounding_on_same_literal(self):
+        class Tied(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("value", torch.tensor([0.625, -0.625]))
+
+            def forward(self):
+                quantize = torch.ops.quantized_decomposed.quantize_per_tensor.default
+                args = (self.value, 0.25, 0, -32768, 32767, torch.int16)
+                return quantize(*args), quantize(*args), self.value
+
+        for generated in (0, 1):
+            with self.subTest(generated=generated):
+                ep = torch.export.export(Tied().eval(), ())
+                first, second, _ = list(ep.graph.nodes)[-1].args[0]
+                for node in (first, second):
+                    node.meta[QPARAM_KEY] = _make_qparam(
+                        scale=[0.25], zero_point=[0], dtype="int16"
+                    )
+                (first, second)[generated].meta[TRANSPORT_REQUANTIZE] = True
+                with ep.graph_module._set_replace_hook(
+                    ep.graph_signature.get_replace_hook()
+                ):
+                    self.assertTrue(QParamSafeConstPropPass().call(ep).modified)
+                self.assertEqual(len(_get_qparam_placeholders(ep)), 2)
+                outputs = ep.module()()
+                self.assertEqual(outputs[generated].dtype, torch.int16)
+                self.assertEqual(outputs[generated].tolist(), [3, -3])
+                self.assertEqual(outputs[1 - generated].tolist(), [2, -2])
+                self.assertEqual(outputs[2].tolist(), [0.625, -0.625])
 
     def test_fold_per_tensor_reshape(self):
         ep = torch.export.export(ConstReshapeModule().eval(), ())

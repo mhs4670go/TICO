@@ -22,10 +22,14 @@ import numpy as np
 import tico
 import tico.passes.decompose_fake_quantize_tensor_qparams as fq_tqparams_module
 import torch
+import torch.ao.quantization.fx._decomposed  # Register explicit Quantize.
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime
 from tico.passes.const_prop_pass import ConstPropPass
-from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
+from tico.passes.decompose_fake_quantize import (
+    DecomposeFakeQuantize,
+    FROM_FAKE_QUANTIZE,
+)
 from tico.passes.decompose_fake_quantize_tensor_qparams import (
     DecomposeFakeQuantizeTensorQParams,
     get_constant_from_tensor,
@@ -34,6 +38,7 @@ from tico.passes.fill_meta_val import FillMetaVal
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
+from tico.utils.convert import traced_run_decompositions
 
 from test.support.helper import num_of_ops
 from test.support.pass_value_test import PassTest, SinglePassValueTest
@@ -296,6 +301,45 @@ class DecomposeFakeQuantizeCacheMaskContractTest(unittest.TestCase):
         ep.graph.lint()
         ep.validate()
         self.assertFalse(DecomposeFakeQuantizeTensorQParams().call(ep).modified)
+
+    def test_tensor_quantizer_origins_survive_torch_decomposition(self):
+        class Parallel(torch.nn.Module):
+            scale: torch.Tensor
+            zp: torch.Tensor
+            enabled: torch.Tensor
+
+            def __init__(self, dtype):
+                super().__init__()
+                self.register_buffer("scale", torch.tensor(0.03, dtype=dtype))
+                self.register_buffer("zp", torch.tensor(0, dtype=torch.int32))
+                self.register_buffer("enabled", torch.tensor(True))
+
+            def forward(self, x):
+                fake = torch.fake_quantize_per_tensor_affine(
+                    x, self.scale, self.zp, -32768, 32767
+                )
+                masked, _ = (
+                    torch.ops.aten._fake_quantize_per_tensor_affine_cachemask_tensor_qparams.default(
+                        x, self.scale, self.zp, self.enabled, -32768, 32767
+                    )
+                )
+                explicit = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    x, 0.03, 0, -32768, 32767, torch.int16
+                )
+                return fake, masked, explicit
+
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(scale_dtype=dtype):
+                ep = torch.export.export(Parallel(dtype), (self.x,))
+                self._lower(ep)
+                ep = traced_run_decompositions(ep)
+                output = next(n for n in ep.graph.nodes if n.op == "output")
+                fake, masked, explicit = output.all_input_nodes
+                for dq in (fake, masked):
+                    quantize = dq.args[0]
+                    self.assertEqual(quantize.target, explicit.target)
+                    self.assertTrue(quantize.meta["custom"][FROM_FAKE_QUANTIZE])
+                self.assertNotIn(FROM_FAKE_QUANTIZE, explicit.meta.get("custom", {}))
 
     def test_disabled_preserves_values_masks_and_output_order(self):
         for lifted in (False, True):

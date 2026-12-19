@@ -62,6 +62,7 @@ TensorStorageIdentityKey = tuple[
 QuantizedTensorCacheKey = tuple[Any, ...]
 ConstPropFoldFilter = Callable[[torch.fx.Node], bool]
 ConstPropFoldedNodeCallback = Callable[[torch.fx.Node, torch.Tensor], None]
+QuantizeEvaluator = Callable[[torch.fx.Node], Callable[..., torch.Tensor] | None]
 
 
 def _get_quantized_decomposed_default_op(op_name: str) -> Any | None:
@@ -374,6 +375,7 @@ def propagate_constants(
     exported_program: ExportedProgram,
     fold_filter: Optional[ConstPropFoldFilter] = None,
     folded_node_callback: Optional[ConstPropFoldedNodeCallback] = None,
+    quantize_evaluator: Optional[QuantizeEvaluator] = None,
 ) -> OrderedDict[torch.fx.Node, torch.Tensor]:
     """Propagate constants and return node-to-constant tensor mappings.
 
@@ -383,6 +385,8 @@ def propagate_constants(
             be folded.
         folded_node_callback: Optional callback invoked after a node is evaluated
             as a constant and before the folded tensor is materialized.
+        quantize_evaluator: Select an alternate kernel for a generated Quantize,
+            or return None to evaluate the original Torch operator.
 
     Quantize ops are cached by tied source tensor identity and quantization
     parameters. This preserves tied weight sharing through constant propagation:
@@ -416,10 +420,16 @@ def propagate_constants(
         )
 
         quantized_tensor_cache_key = None
+        evaluator = None
         if node.target in quantize_ops:
+            if quantize_evaluator is not None:
+                evaluator = quantize_evaluator(node)
             quantized_tensor_cache_key = _get_quantized_tensor_cache_key(
                 node, args_data, kwargs_data
             )
+            # Equal grids can have different rounding rules on the same weight.
+            if evaluator is not None and quantized_tensor_cache_key is not None:
+                quantized_tensor_cache_key = (evaluator, quantized_tensor_cache_key)
             if (
                 quantized_tensor_cache_key is not None
                 and quantized_tensor_cache_key in quantized_tensor_cache
@@ -431,7 +441,8 @@ def propagate_constants(
 
         # Propagate constant because all of its args are constant tensors.
         with torch.no_grad():
-            prop_constant_tensor = node.target(*args_data, **kwargs_data)
+            target = evaluator if evaluator is not None else node.target
+            prop_constant_tensor = target(*args_data, **kwargs_data)
 
         if folded_node_callback is not None:
             folded_node_callback(node, prop_constant_tensor)
@@ -577,10 +588,12 @@ class ConstPropPass(PassBase):
         *,
         fold_filter: Optional[ConstPropFoldFilter] = None,
         folded_node_callback: Optional[ConstPropFoldedNodeCallback] = None,
+        quantize_evaluator: Optional[QuantizeEvaluator] = None,
     ) -> None:
         super().__init__()
         self._fold_filter = fold_filter
         self._folded_node_callback = folded_node_callback
+        self._quantize_evaluator = quantize_evaluator
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
         logger = logging.getLogger(__name__)
@@ -594,6 +607,7 @@ class ConstPropPass(PassBase):
                 exported_program,
                 fold_filter=self._fold_filter,
                 folded_node_callback=self._folded_node_callback,
+                quantize_evaluator=self._quantize_evaluator,
             )
         )
         # [3]

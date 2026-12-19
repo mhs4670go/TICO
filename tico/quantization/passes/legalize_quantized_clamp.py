@@ -29,7 +29,11 @@ from torch.export import ExportedProgram
 
 from tico.passes import ops
 from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
-from tico.quantization.passes.transport_domains import exact_step_ratio, TensorDomain
+from tico.quantization.passes.transport_domains import (
+    circle_codes,
+    exact_step_ratio,
+    TensorDomain,
+)
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils import logging
 from tico.utils.errors import NotYetSupportedError
@@ -273,14 +277,6 @@ def _quantize_real_bound(
     return quantized.to(dtype=dtype)
 
 
-def _circle_codes(values: torch.Tensor, domain: QuantParam) -> torch.Tensor:
-    """Circle rounds FLOAT32 ties away from zero on an affine conversion."""
-    assert domain.scale and domain.zero_point
-    scaled = values / domain.scale[0]
-    rounded = scaled.trunc() + scaled.sign() * (scaled.frac().abs() >= 0.5)
-    return (rounded + domain.zero_point[0]).clamp(*quant_min_max(domain.dtype))
-
-
 def clamp_observers(
     exported_program: ExportedProgram,
     node: torch.fx.Node,
@@ -289,6 +285,8 @@ def clamp_observers(
     requests: dict[QuantizeRoute, QuantParam],
     *,
     from_fake: bool | None,
+    reachable: tuple[float, float] | None = None,
+    bounds: tuple[float | None, float | None] | None = None,
 ) -> tuple[bool, set[QuantizeRoute]] | None:
     """Prove which observers can share one integer Clamp, before rewriting it.
 
@@ -305,7 +303,8 @@ def clamp_observers(
         return False, set()
     args = ClampArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
     limits = []
-    for value, default in ((args.min, -math.inf), (args.max, math.inf)):
+    minimum, maximum = bounds if bounds is not None else (args.min, args.max)
+    for value, default in ((minimum, -math.inf), (maximum, math.inf)):
         bound = (
             _get_constant_tensor(exported_program, value)
             if value is not None
@@ -324,12 +323,15 @@ def clamp_observers(
     step = source.scale[0]
     scale, zp, _, _, _ = _validate_qparam(execution, context=node.name)
     ends = torch.tensor(quant_min_max(source.dtype), dtype=torch.float32)
-    ends = ((ends - source.zero_point[0]) * step).reshape((2,) + (1,) * lo.ndim)
+    ends = (ends - source.zero_point[0]) * step
+    if reachable is not None:
+        ends = torch.tensor(reachable, dtype=torch.float32)
+    ends = ends.reshape((2,) + (1,) * lo.ndim)
     expected = ends.clamp(lo, hi)
     # Input conversion and offline bound encoding have different tie rules.
     low = _quantize_real_bound(lo, execution, context=node.name, from_fake=from_fake)
     high = _quantize_real_bound(hi, execution, context=node.name, from_fake=from_fake)
-    codes = _circle_codes(ends, execution).clamp(low, high)
+    codes = circle_codes(ends, execution).clamp(low, high)
     restored = (codes - zp) * scale
     # A constant result, or a range whose only possible interior code
     # represents zero, needs no step constraint.
@@ -352,7 +354,7 @@ def clamp_observers(
         if not exact_interior and request.scale[0] != scale:
             continue
         reference = _request_codes(expected, request, from_fake=bool(fake))
-        if torch.equal(_circle_codes(restored, request), reference):
+        if torch.equal(circle_codes(restored, request), reference):
             preserved.add(route)
     return raw, preserved
 

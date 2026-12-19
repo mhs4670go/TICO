@@ -21,7 +21,7 @@ import math
 import operator
 import tempfile
 import unittest
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -36,6 +36,8 @@ from circle_schema import circle
 from tico.circle import CircleDocument, extract_by_operator_indices
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.circle.runtime.errors import UnsupportedCircleOperatorError
+from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
+from tico.quantization.passes.basic_transport_plan import validate_plan
 from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
     FLOAT_EMBEDDING,
@@ -564,6 +566,145 @@ class TransportDomainValidationTest(unittest.TestCase):
             NotYetSupportedError, "Quantize arguments disagree"
         ):
             _validate(node)
+
+
+class BasicTransportAnalysisTest(unittest.TestCase):
+    @staticmethod
+    def _export(*, conflict=False):
+        class Branches(torch.nn.Module):
+            left: torch.Tensor
+            right: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("left", torch.tensor([[0.25, -0.25]]))
+                self.register_buffer("right", torch.ones(1, 2), persistent=False)
+
+            def forward(self, value, other):
+                fq = torch.fake_quantize_per_tensor_affine
+                joined = torch.cat((value, self.left, self.right), dim=1)
+                narrow = fq(joined, 0.125, 0, -32767, 32767)
+                if conflict:
+                    return (
+                        narrow,
+                        fq(other.reshape(2, 2), 0.125, 128, 0, 255),
+                        fq(other.permute(1, 0), 0.5, 128, 0, 255),
+                    )
+                return joined, narrow, self.left, self.right
+
+        ep = torch.export.export(
+            Branches().eval(), (torch.zeros(1, 2), torch.zeros(1, 4))
+        )
+        with ep.graph_module._set_replace_hook(ep.graph_signature.get_replace_hook()):
+            DecomposeFakeQuantize().call(ep)
+        source = next(
+            n for n in ep.graph.nodes if n.name == ep.graph_signature.user_inputs[0]
+        )
+        source.meta[QPARAM_KEY] = QuantParam(
+            dtype="int16", scale=[0.125], zero_point=[0], min=[-1.0], max=[1.0]
+        )
+        return ep
+
+    @staticmethod
+    def _snapshot(ep):
+        # Keep the FX identities but detach metadata and tiny literal contents.
+        # Graph text alone misses changes to nested qparams and clipping flags.
+        return (
+            str(ep.graph),
+            [
+                (n, tuple(n.users), repr(n.meta), copy.deepcopy(n.meta.get(QPARAM_KEY)))
+                for n in ep.graph.nodes
+            ],
+            copy.deepcopy(ep.graph_signature),
+            [
+                [
+                    (name, id(t), t.data_ptr(), t.dtype, t.tolist())
+                    for name, t in bindings.items()
+                ]
+                for bindings in (ep.state_dict, ep.constants)
+            ],
+        )
+
+    def test_analysis_and_planning_are_read_only_and_repeatable(self):
+        ep = self._export()
+        resolver = ResolveTransportDomains(basic_plan=True)
+        narrow = next(
+            n
+            for n in ep.graph.nodes
+            if n.target == torch.ops.quantized_decomposed.quantize_per_tensor.default
+        )
+        self.assertNotIn("_preserve_affine_clipping", narrow.meta)
+        before = self._snapshot(ep)
+        analysis = resolver.analyze(ep)
+        self.assertEqual(self._snapshot(ep), before)
+        self.assertIn(narrow, analysis.facts.clipping)
+        for node, payload in constant_tensors(ep).items():
+            self.assertIs(analysis.facts.constants[node], payload)
+        plan = resolver.plan_basic(ep, analysis)
+        self.assertEqual(self._snapshot(ep), before)
+        validate_plan(ep, analysis, plan)
+        repeated = resolver.analyze(ep)
+        self.assertEqual(analysis, repeated)
+        self.assertEqual(plan, resolver.plan_basic(ep, repeated))
+        self.assertEqual(self._snapshot(ep), before)
+
+        with ep.graph_module._set_replace_hook(ep.graph_signature.get_replace_hook()):
+            self.assertTrue(resolver.call(ep).modified)
+            self.assertIn(narrow, ep.graph.nodes)
+            self.assertTrue(narrow.meta["_preserve_affine_clipping"])
+            validate_transport_domains(ep)
+            applied = self._snapshot(ep)
+            for replay in (resolver, ResolveTransportDomains(basic_plan=True)):
+                self.assertFalse(replay.call(ep).modified)
+                self.assertEqual(self._snapshot(ep), applied)
+
+    def test_failure_leaves_earlier_valid_branch_unmodified(self):
+        ep = self._export(conflict=True)
+        before = self._snapshot(ep)
+        with self.assertRaisesRegex(
+            NotYetSupportedError, "Ambiguous transport source.*incompatible unanchored"
+        ):
+            ResolveTransportDomains(basic_plan=True).call(ep)
+        self.assertEqual(self._snapshot(ep), before)
+
+    def test_validation_rejects_a_different_rounding_effect_on_the_same_grid(self):
+        class Decimal(torch.nn.Module):
+            def forward(self, x):
+                u8 = torch.fake_quantize_per_tensor_affine(x, 0.05, 128, 0, 255)
+                return torch.fake_quantize_per_tensor_affine(
+                    u8.clamp(-0.555, 0.555), 0.03, 0, -32768, 32767
+                )
+
+        ep = torch.export.export(Decimal(), (torch.zeros(1, 2),))
+        DecomposeFakeQuantize().call(ep)
+        before = self._snapshot(ep)
+        resolver = ResolveTransportDomains(basic_plan=True)
+        analysis = resolver.analyze(ep)
+        plan = resolver.plan_basic(ep, analysis)
+        paths = dict(plan.paths)
+        (path,) = (key for key, step in paths.items() if step.from_fake is True)
+        paths[path] = replace(paths[path], from_fake=False)
+        with self.assertRaisesRegex(ValueError, "Invalid Clamp effect"):
+            validate_plan(ep, analysis, replace(plan, paths=paths))
+        self.assertEqual(self._snapshot(ep), before)
+
+    def test_validation_requires_raw_path_and_narrow_clipping(self):
+        ep = self._export()
+        resolver = ResolveTransportDomains(basic_plan=True)
+        before = self._snapshot(ep)
+        analysis = resolver.analyze(ep)
+        plan = resolver.plan_basic(ep, analysis)
+        (narrow,) = analysis.facts.clipping
+        raw = (analysis.observers[narrow].source, None)
+        paths = dict(plan.paths)
+        del paths[raw]
+        with self.assertRaisesRegex(ValueError, "Incomplete raw"):
+            validate_plan(ep, analysis, replace(plan, paths=paths))
+        with self.assertRaisesRegex(ValueError, "Cannot erase.*clipping"):
+            validate_plan(
+                ep, analysis, replace(plan, identities=plan.identities | {narrow})
+            )
+        self.assertEqual(self._snapshot(ep), before)
 
 
 class TransportResolverSemanticsTest(unittest.TestCase):

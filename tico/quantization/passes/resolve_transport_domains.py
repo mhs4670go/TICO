@@ -17,13 +17,19 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
 
 import torch
 from torch.export import ExportedProgram
 
 from tico.passes import ops
 from tico.passes.decompose_fake_quantize import FROM_FAKE_QUANTIZE
+from tico.quantization.passes.basic_transport_plan import (
+    analyze_paths,
+    BasicPlan,
+    PathAnalysis,
+    plan_paths,
+    validate_plan,
+)
 from tico.quantization.passes.legalize_quantized_clamp import (
     CLAMP_FAKE_QUANTIZE,
     clamp_observers,
@@ -36,6 +42,14 @@ from tico.quantization.passes.preserve_embedding_quantization import (
 from tico.quantization.passes.propagate_qparam_forward import (
     propagate_arithmetic_domain,
 )
+from tico.quantization.passes.transport_analysis import (
+    _arg,
+    _from_fake_quantize,
+    _unresolved_quantization_boundary,
+    analyze_transport,
+    QuantizationRequest,
+    TransportAnalysis,
+)
 from tico.quantization.passes.transport_domains import (
     can_represent_domain,
     can_represent_literal,
@@ -45,45 +59,13 @@ from tico.quantization.passes.transport_domains import (
     same_domain,
     TensorDomain,
     transport_inputs,
-    validate_quantize,
+    TRANSPORT_REQUANTIZE,
 )
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
-from tico.utils.mx.dtypes import (
-    assert_supported_mx_export_options,
-    is_mx_dtype,
-    mx_dtype_from_elem_format,
-    normalize_mx_axis,
-    normalize_mx_elem_format,
-)
+from tico.utils.mx.dtypes import is_mx_dtype
 from tico.utils.passes import PassBase, PassResult
-from tico.utils.utils import get_quant_dtype, quant_min_max, quant_storage_dtype
-from tico.utils.validate_args_kwargs import (
-    DequantizePerTensorArgs,
-    QuantizePerTensorArgs,
-)
-
-
-def _schema(node: torch.fx.Node) -> str:
-    return getattr(getattr(node.target, "_schema", None), "name", "")
-
-
-def _unresolved_quantization_boundary(node: torch.fx.Node) -> bool:
-    """Missing metadata never authorizes inference across an explicit boundary.
-
-    Weight DQ domains become authoritative only after RemoveWeightDequantOp
-    can materialize their constant carriers. Preserve consumer quantizers until
-    that domain is known, including during standalone resolver calls.
-    """
-    name = _schema(node)
-    return QPARAM_KEY not in node.meta and name.startswith(
-        (
-            "quantized_decomposed::quantize",
-            "quantized_decomposed::dequantize",
-            "circle_custom::quantize",
-            "circle_custom::dequantize",
-        )
-    )
+from tico.utils.utils import quant_min_max, quant_storage_dtype
 
 
 def _assign(node: torch.fx.Node, domain: QuantParam) -> None:
@@ -192,112 +174,6 @@ def _residual_uses(nodes: list[torch.fx.Node]) -> set[torch.fx.Node]:
     return residual
 
 
-def _arg(node: torch.fx.Node, index: int):
-    if index < len(node.args):
-        return node.args[index]
-    argument = getattr(node.target, "_schema").arguments[index]
-    return node.kwargs.get(argument.name, argument.default_value)
-
-
-def _mx_options(node: torch.fx.Node) -> tuple[str, int, str, str]:
-    source = _arg(node, 0)
-    assert isinstance(source, torch.fx.Node)
-    if _schema(node) == "circle_custom::dequantize_mx":
-        source = _arg(source, 0)
-        assert isinstance(source, torch.fx.Node)
-    element, raw_axis = _arg(node, 1), _arg(node, 2)
-    assert isinstance(element, str) and isinstance(raw_axis, int)
-    elem_format = normalize_mx_elem_format(element)
-    axis = normalize_mx_axis(raw_axis, source.meta["val"].ndim)
-    method, rounding = _arg(node, 3), _arg(node, 4)
-    assert isinstance(method, str) and isinstance(rounding, str)
-    assert_supported_mx_export_options(
-        elem_format=elem_format, shared_exp_method=method, round=rounding
-    )
-    return elem_format, axis, method, rounding
-
-
-def _from_fake_quantize(quantize: torch.fx.Node) -> bool:
-    return quantize.meta.get("custom", {}).get(FROM_FAKE_QUANTIZE, False)
-
-
-@dataclass(frozen=True)
-class QuantizationRequest:
-    """One marker destination and executable effect, not a storage assignment."""
-
-    quantize: torch.fx.Node
-    dequantize: torch.fx.Node
-    source: torch.fx.Node
-    domain: QuantParam
-    effect: tuple
-    preserve_clipping: bool
-    from_fake_quantize: bool
-
-
-def _requests(graph: torch.fx.Graph) -> list[QuantizationRequest]:
-    result = []
-    effect: tuple
-    for dq in graph.nodes:
-        schema = _schema(dq)
-        if (
-            schema == "quantized_decomposed::dequantize_per_tensor"
-            and dq.target
-            == torch.ops.quantized_decomposed.dequantize_per_tensor.default
-        ):
-            q = _arg(dq, 0)
-            assert isinstance(q, torch.fx.Node)
-            if q.target != torch.ops.quantized_decomposed.quantize_per_tensor.default:
-                continue
-            qa = QuantizePerTensorArgs(*[_arg(q, i) for i in range(6)])
-            if dq.kwargs.get("out_dtype") is not None:
-                raise NotYetSupportedError(
-                    f"Quantization request {dq.name}: explicit Dequantize out_dtype is unsupported; it cannot be discarded during folding."
-                )
-            da = DequantizePerTensorArgs(*[_arg(dq, i) for i in range(6)])
-            if (qa.scale, qa.zero_p, qa.dtype, qa.quant_min, qa.quant_max) != (
-                da.scale,
-                da.zero_point,
-                da.dtype,
-                da.quant_min,
-                da.quant_max,
-            ):
-                continue
-            domain = QuantParam(
-                dtype=get_quant_dtype(qa.quant_min, qa.quant_max),
-                scale=[qa.scale],
-                zero_point=[qa.zero_p],
-            )
-            effect = (qa.quant_min, qa.quant_max, qa.dtype)
-            preserve = bool(q.meta.get("_preserve_affine_clipping")) or (
-                domain.dtype == "int16" and qa.quant_min == -32767
-            )
-            if preserve:
-                q.meta["_preserve_affine_clipping"] = True
-        elif schema == "circle_custom::dequantize_mx":
-            q = _arg(dq, 0)
-            assert isinstance(q, torch.fx.Node)
-            if _schema(q) != "circle_custom::quantize_mx" or _mx_options(
-                q
-            ) != _mx_options(dq):
-                continue
-            options = _mx_options(q)
-            domain = QuantParam(
-                dtype=mx_dtype_from_elem_format(options[0]),
-                quantized_dimension=options[1],
-            )
-            effect, preserve = options, False
-        else:
-            continue
-        source = _arg(q, 0)
-        assert isinstance(source, torch.fx.Node)
-        result.append(
-            QuantizationRequest(
-                q, dq, source, domain, effect, preserve, _from_fake_quantize(q)
-            )
-        )
-    return result
-
-
 def _insert_conversion(
     source: torch.fx.Node, domain: QuantParam, before: torch.fx.Node | None = None
 ) -> torch.fx.Node:
@@ -338,6 +214,7 @@ def _insert_conversion(
         output.meta["custom"].pop(FROM_FAKE_QUANTIZE)
     output.meta.pop(FLOAT_EMBEDDING, None)
     output.meta.pop("_preserve_affine_clipping", None)
+    output.meta[TRANSPORT_REQUANTIZE] = True
     _assign(output, domain)
     output.meta["val"] = torch.empty_like(
         source.meta["val"], dtype=quant_storage_dtype(domain.dtype)
@@ -354,18 +231,22 @@ class ResolveTransportDomains(PassBase):
     from tensor qparams after destructive rewrites.
     """
 
-    def __init__(self):
+    def __init__(self, *, basic_plan: bool = False):
+        self.basic_plan = basic_plan
         self.requests: tuple[QuantizationRequest, ...] = ()
         self._marker_quantizers: set[torch.fx.Node] = set()
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
         graph = exported_program.graph
-        nodes = list(graph.nodes)
-        self._floating_constants = {
-            node
-            for node, value in constant_tensors(exported_program).items()
-            if value.is_floating_point()
-        }
+        plan = None
+        if self.basic_plan:
+            observations = self.analyze(exported_program)
+            facts = observations.facts
+            plan = self.plan_basic(exported_program, observations)
+            validate_plan(exported_program, observations, plan)
+        else:
+            facts = analyze_transport(exported_program)
+        nodes = facts.nodes
         before = (
             str(graph),
             {
@@ -376,115 +257,115 @@ class ResolveTransportDomains(PassBase):
                 for node in nodes
             },
         )
-        for node in nodes:
-            if QPARAM_KEY in node.meta:
-                continue
-            if (
-                node.target
-                == torch.ops.quantized_decomposed.quantize_per_tensor.default
-            ):
-                args = QuantizePerTensorArgs(*[_arg(node, i) for i in range(6)])
-                if (
-                    get_quant_dtype(args.quant_min, args.quant_max) == "int16"
-                    and args.quant_min == -32767
-                ):
-                    node.meta["_preserve_affine_clipping"] = True
-                _assign(
-                    node,
-                    QuantParam(
-                        dtype=get_quant_dtype(args.quant_min, args.quant_max),
-                        scale=[args.scale],
-                        zero_point=[args.zero_p],
-                    ),
-                )
-            elif _schema(node) == "circle_custom::quantize_mx":
-                options = _mx_options(node)
-                _assign(
-                    node,
-                    QuantParam(
-                        dtype=mx_dtype_from_elem_format(options[0]),
-                        quantized_dimension=options[1],
-                    ),
-                )
-        # Validate marker arguments before lowering can erase range/storage proof.
-        for node in nodes:
-            if (
-                node.target
-                == torch.ops.quantized_decomposed.quantize_per_tensor.default
-            ):
-                if _arg(node, 3) == -32767 and _arg(node, 4) == 32767:
-                    node.meta["_preserve_affine_clipping"] = True
-                validate_quantize(node)
-        for node in nodes:
-            domain = node.meta.get(QPARAM_KEY)
-            if domain is not None and is_mx_dtype(domain.dtype):
-                domain = copy.deepcopy(domain)
-                if _schema(node) in {
-                    "circle_custom::quantize_mx",
-                    "circle_custom::dequantize_mx",
-                }:
-                    domain.quantized_dimension = _mx_options(node)[1]
-                else:
-                    domain.quantized_dimension = normalize_mx_axis(
-                        domain.quantized_dimension, node.meta["val"].ndim
-                    )
-                _assign(node, domain)
-        requests = _requests(graph)
-        self.requests = tuple(requests)
+        self.requests = facts.requests
         self._marker_quantizers.intersection_update(nodes)
-        self._marker_quantizers.update(request.quantize for request in requests)
-        self._request_sources = {request.source for request in requests}
+        self._marker_quantizers.update(r.quantize for r in self.requests)
+        for node in facts.clipping:
+            node.meta["_preserve_affine_clipping"] = True
+        if plan is None:
+            for node, domain in facts.anchors.items():
+                if node.meta.get(QPARAM_KEY) != domain:
+                    _assign(node, domain)
+            self._resolve_shared(exported_program, facts)
+        else:
+            self._apply_basic(plan)
+        self._lower(self.requests, None if plan is None else plan.identities)
+        if plan is None:
+            self._prune_markers()
+        graph.eliminate_dead_code()
+        graph.lint()
+        exported_program.graph_module.recompile()
+        after = (
+            str(graph),
+            {
+                node: (
+                    node.meta.get(QPARAM_KEY),
+                    node.meta.get("_preserve_affine_clipping"),
+                )
+                for node in graph.nodes
+            },
+        )
+        return PassResult(before != after)
+
+    @staticmethod
+    def analyze(ep: ExportedProgram) -> PathAnalysis:
+        return analyze_paths(ep, analyze_transport(ep))
+
+    @staticmethod
+    def plan_basic(ep: ExportedProgram, observations: PathAnalysis) -> BasicPlan:
+        return plan_paths(ep, observations)
+
+    @staticmethod
+    def _apply_basic(plan: BasicPlan) -> None:
+        """Materialize the validated edges, cloning before changing any original."""
+        live = {}
+        originals = set()
+        for path, decision in plan.paths.items():
+            if decision.bypass:
+                continue
+            node, _ = path
+            if node in originals:
+                with node.graph.inserting_before(node):
+                    live[path] = node.graph.node_copy(node)
+            else:
+                live[path] = node
+                originals.add(node)
+
+        replacements = {}
+        for path, decision in plan.paths.items():
+            if decision.bypass:
+                live[path] = live[decision.inputs[0]]
+                continue
+            node = live[path]
+            if (
+                decision.domain is not None
+                and node.target != torch.ops.aten.split_with_sizes.default
+                and (
+                    node is not path[0] or node.meta.get(QPARAM_KEY) != decision.domain
+                )
+            ):
+                _assign(node, decision.domain)
+            if not decision.inputs:
+                continue
+            if node.target in ops.aten.clamp:
+                node.meta[CLAMP_FAKE_QUANTIZE] = decision.from_fake
+                if decision.bounds is not None:
+                    node.args = (decision.inputs[0][0], *decision.bounds)
+                    node.kwargs = {}
+            for edge in dict.fromkeys(decision.inputs):
+                source = live[edge]
+                if edge[0] in decision.convert:
+                    assert decision.domain is not None
+                    source = _insert_conversion(source, decision.domain, before=node)
+                if source is not edge[0]:
+                    node.replace_input_with(edge[0], source)
+            if decision.after is not None:
+                conversion = _insert_conversion(node, decision.after)
+                live[path] = replacements[node] = conversion
+        for quantize, edge in plan.sources.items():
+            if live[edge] is not edge[0]:
+                quantize.replace_input_with(edge[0], live[edge])
+
+        # Raw arithmetic and graph outputs have no private path. Keep the
+        # signature replacement hook active and exclude the new adapter itself.
+        for node, replacement in replacements.items():
+            node.replace_all_uses_with(
+                replacement,
+                delete_user_cb=lambda user: user is not replacement,
+                propagate_meta=False,
+            )
+
+    def _resolve_shared(self, exported_program, facts: TransportAnalysis):
+        nodes = facts.nodes
+        self._floating_constants = set(facts.floating)
+        self._request_sources = {r.source for r in self.requests}
         desired = {
-            node: copy.deepcopy(node.meta[QPARAM_KEY])
-            for node in nodes
-            if is_transport(node) and QPARAM_KEY in node.meta
+            node: domain for node, domain in facts.anchors.items() if is_transport(node)
         }
         self._assigned_transport = set(desired)
-        for request in requests:
-            q, dq, source, domain = (
-                request.quantize,
-                request.dequantize,
-                request.source,
-                request.domain,
-            )
-            _assign(q, domain)
-            if dq.meta.get(EXPLICIT_EMBEDDING):
-                continue
-            _assign(dq, domain)
-            if source.target in ops.aten.clamp and not is_mx_dtype(domain.dtype):
-                # Direct and transported Clamp requests need the same proof.
-                continue
-            if is_transport(source):
-                # Affine marker requests are grouped during backward inference.
-                # Keep bare assignments separate from independent consumers.
-                if is_mx_dtype(domain.dtype):
-                    desired.setdefault(source, domain)
-            elif (
-                not source.meta.get(FLOAT_EMBEDDING)
-                and QPARAM_KEY not in source.meta
-                and not _unresolved_quantization_boundary(source)
-                and (
-                    source not in self._floating_constants or is_mx_dtype(domain.dtype)
-                )
-            ):
-                # First direct producer request retains the existing NPU input
-                # policy; independent transport requests cannot win this race.
-                _assign(source, domain)
-        # Float literal regions retain shared real-valued consumers. Quantized
-        # connections obtain separate encoded values during materialization.
-        self._floating_constants = {
-            node for node in self._floating_constants if QPARAM_KEY not in node.meta
-        }
-        for node in nodes:
-            if (
-                is_transport(node)
-                and QPARAM_KEY not in node.meta
-                and all(
-                    source in self._floating_constants
-                    for source in transport_inputs(node)
-                )
-            ):
-                self._floating_constants.add(node)
+        for request in self.requests:
+            if is_transport(request.source) and is_mx_dtype(request.domain.dtype):
+                desired.setdefault(request.source, request.domain)
         # Forward facts and input-derived arithmetic fallbacks outrank backward
         # transport demands. Interleave them in graph order so transports before
         # arithmetic, and alternating fallback/transport chains, are covered.
@@ -514,7 +395,8 @@ class ResolveTransportDomains(PassBase):
             actual = map_transport_domain(inputs[0].meta[QPARAM_KEY], node)
             _assign(node, actual)
             self._bare_request(node, actual, destination)
-        self._lower(requests)
+
+    def _prune_markers(self):
         # Late constant materialization can establish a previously unknown
         # transport grid after its DQ was lowered. Keep marker provenance until
         # final refresh so a now-proven identity does not survive as extra work.
@@ -537,20 +419,6 @@ class ResolveTransportDomains(PassBase):
                 and not quantize.meta.get("_preserve_affine_clipping")
             ):
                 quantize.replace_all_uses_with(source, propagate_meta=False)
-        graph.eliminate_dead_code()
-        graph.lint()
-        exported_program.graph_module.recompile()
-        after = (
-            str(graph),
-            {
-                node: (
-                    node.meta.get(QPARAM_KEY),
-                    node.meta.get("_preserve_affine_clipping"),
-                )
-                for node in graph.nodes
-            },
-        )
-        return PassResult(before != after)
 
     def _forward_known_domains(self, exported_program, desired, proposals=None):
         alternatives: dict[torch.fx.Node, dict[QuantizeRoute, torch.fx.Node]] = {}
@@ -945,7 +813,7 @@ class ResolveTransportDomains(PassBase):
             conversion.replace_input_with(conversion, node)
 
     @staticmethod
-    def _lower(requests):
+    def _lower(requests, identities=None):
         for request in requests:
             q, dq = request.quantize, request.dequantize
             if dq.meta.get(EXPLICIT_EMBEDDING):
@@ -958,13 +826,16 @@ class ResolveTransportDomains(PassBase):
             source = _arg(q, 0)
             assert isinstance(source, torch.fx.Node)
             actual = source.meta.get(QPARAM_KEY)
-            replacement = (
-                source
-                if actual is not None
-                and same_domain(actual, request.domain)
-                and not request.preserve_clipping
-                else q
+            identity = (
+                (
+                    actual is not None
+                    and same_domain(actual, request.domain)
+                    and not request.preserve_clipping
+                )
+                if identities is None
+                else q in identities
             )
+            replacement = source if identity else q
             dq.replace_all_uses_with(replacement, propagate_meta=False)
 
     def _concat(self, node, inputs, destination):

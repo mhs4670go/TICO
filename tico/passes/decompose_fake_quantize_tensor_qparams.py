@@ -29,7 +29,7 @@ from torch._export.utils import (
 # To import torch.ops.quantized_decomposed related operator
 from torch.export import ExportedProgram
 
-from tico.passes.decompose_fake_quantize import get_quant_type
+from tico.passes.decompose_fake_quantize import FROM_FAKE_QUANTIZE, get_quant_type
 from tico.utils.graph import create_node
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import (
@@ -189,8 +189,9 @@ class DecomposeFakeQuantizeTensorQParams(PassBase):
     Otherwise, it can't be converted to the edge IR because fake quantize operator is not Aten Canonical.
 
     Enabled fake quantization requires scale/zp tensors that can be constant-folded
-    to the scalar qparams accepted by the Q/DQ operators. Disabled cachemask sites
-    bypass Q/DQ without inspecting scale/zp.
+    to the scalar qparams accepted by the Q/DQ operators. Both overloads mark their
+    generated Q so Clamp bound encoding can recover fake-quant rounding. Disabled
+    cachemask sites bypass Q/DQ without inspecting scale/zp.
 
     Cachemask fake quantization also requires a constant enable flag. When disabled,
     it clones the input and produces an all-true mask without applying Q/DQ.
@@ -411,6 +412,7 @@ class DecomposeFakeQuantizeTensorQParams(PassBase):
                         kwargs=quant_kwargs,
                         origin=node,
                     )
+                    quant.meta["custom"] = {FROM_FAKE_QUANTIZE: True}
                     dequant = create_node(
                         g,
                         qd.dequantize_per_tensor.default,
@@ -454,6 +456,7 @@ class DecomposeFakeQuantizeTensorQParams(PassBase):
                         kwargs=quant_kwargs,
                         origin=node,
                     )
+                    quant.meta["custom"] = {FROM_FAKE_QUANTIZE: True}
                     dequant = create_node(
                         g,
                         qd.dequantize_per_tensor.default,

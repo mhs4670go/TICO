@@ -276,6 +276,12 @@ interface. The [numerical evaluation API](./evaluation/README.md) handles
 comparisons with Circle; the [export guide](./recipes/export/README.md) covers
 model-specific export stages and artifacts.
 
+For quantized Clamp endpoints, export distinguishes scalar and tensor fake
+quantization from explicit Quantize. A generated Circle transport conversion
+rounds FLOAT32 ties away from zero for both dynamic operands and folded
+constants. A directly evaluated Torch Quantize can instead round ties to even.
+See the [transport and rounding rules](../../docs/design.md#56-conditional-quantization-bundle).
+
 ## Python PTQ configuration
 
 Import the public configuration types and helpers from
