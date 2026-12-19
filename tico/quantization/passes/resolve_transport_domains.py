@@ -32,6 +32,8 @@ from tico.quantization.passes.basic_transport_plan import (
 )
 from tico.quantization.passes.legalize_quantized_clamp import (
     CLAMP_FAKE_QUANTIZE,
+    CLAMP_GUARDS,
+    clamp_guards,
     clamp_observers,
     QuantizeRoute,
 )
@@ -70,6 +72,60 @@ from tico.utils.utils import quant_min_max, quant_storage_dtype
 
 def _assign(node: torch.fx.Node, domain: QuantParam) -> None:
     node.meta[QPARAM_KEY] = copy.deepcopy(domain)
+
+
+def _set_clamp_effect(node, source, destination, fake):
+    node.meta[CLAMP_FAKE_QUANTIZE] = fake
+    limits = _arg(node, 1), _arg(node, 2)
+    node.meta.pop(CLAMP_GUARDS, None)
+    if all(v is None or isinstance(v, (int, float)) for v in limits):
+        guards = clamp_guards(source, destination, limits, fake)
+        if guards:
+            node.meta[CLAMP_GUARDS] = guards
+
+
+def _distribute_joined_clamps(ep, facts):
+    """Expose per-operand endpoints to the existing shared route selection.
+
+    The public resolver stops backward proposals at arithmetic. A scalar
+    Clamp after a copy would otherwise hide earlier clipping from its own
+    quantizer. Normalize just that use, retaining the join's other users.
+    """
+    if not any(
+        r.source.target in ops.aten.clamp and is_transport(_arg(r.source, 0))
+        for r in (*facts.requests, *facts.standalone)
+    ) or not any(node.target == torch.ops.aten.cat.default for node in facts.nodes):
+        return facts
+    paths = analyze_paths(ep, facts)
+    if not paths.distributed:
+        return facts
+
+    def distribute(outer, observer):
+        copies = {}
+
+        def copy_path(node):
+            if node not in paths.inputs:
+                return node
+            if node not in copies:
+                limits = paths.distributed.get((node, observer))
+                if limits is not None:
+                    clone = ep.graph.node_copy(node)
+                    clone.args = (paths.inputs[node][0], *limits)
+                    clone.kwargs = {}
+                else:
+                    clone = ep.graph.node_copy(node, copy_path)
+                copies[node] = clone
+            return copies[node]
+
+        with ep.graph.inserting_before(outer):
+            replacement = copy_path(paths.inputs[outer][0])
+        outer.replace_all_uses_with(replacement, propagate_meta=False)
+
+    for (outer, observer), limits in paths.distributed.items():
+        if limits is None and outer.users:
+            distribute(outer, observer)
+    ep.graph.eliminate_dead_code()
+    return analyze_transport(ep)
 
 
 def _uniform_inputs(inputs: list[torch.fx.Node]) -> bool:
@@ -257,8 +313,10 @@ class ResolveTransportDomains(PassBase):
                 for node in nodes
             },
         )
+        if plan is None:
+            facts = _distribute_joined_clamps(exported_program, facts)
         self.requests = facts.requests
-        self._marker_quantizers.intersection_update(nodes)
+        self._marker_quantizers.intersection_update(facts.nodes)
         self._marker_quantizers.update(r.quantize for r in self.requests)
         for node in facts.clipping:
             node.meta["_preserve_affine_clipping"] = True
@@ -329,6 +387,8 @@ class ResolveTransportDomains(PassBase):
                 continue
             if node.target in ops.aten.clamp:
                 node.meta[CLAMP_FAKE_QUANTIZE] = decision.from_fake
+                if decision.guards:
+                    node.meta[CLAMP_GUARDS] = decision.guards
                 if decision.bounds is not None:
                     node.args = (decision.inputs[0][0], *decision.bounds)
                     node.kwargs = {}
@@ -446,6 +506,18 @@ class ResolveTransportDomains(PassBase):
                     if proposals is None:
                         continue
                     source = _arg(node, 0)
+                    routes = proposals.get(node, {})
+                    if (
+                        len(routes) > 1
+                        and len({grid for grid, _ in routes}) == 1
+                        and source.op == "placeholder"
+                        and source.name in exported_program.graph_signature.user_inputs
+                        and QPARAM_KEY not in source.meta
+                        and not source.meta.get(FLOAT_EMBEDDING)
+                    ):
+                        # Equal FQ and Q/DQ grids establish one input ABI. Keep
+                        # both effects in _route_clamp for bound selection.
+                        _assign(source, next(iter(routes.values())))
                     if (
                         QPARAM_KEY in source.meta
                         and not source.meta.get(FLOAT_EMBEDDING)
@@ -471,6 +543,14 @@ class ResolveTransportDomains(PassBase):
                             f"Ambiguous transport source {node.name}: incompatible unanchored requests {first} and {others[0]}."
                         )
                     _assign(node, first)
+                    if (
+                        node.target in ops.aten.clamp
+                        and _arg(node, 0).op != "placeholder"
+                        and first.dtype in ("int16", "uint8")
+                        and first.quantized_dimension is None
+                    ):
+                        _, fake = next(iter(proposals[node]))
+                        _set_clamp_effect(node, None, first, fake)
                 continue
             if node.meta.get(FLOAT_EMBEDDING) or node in self._floating_constants:
                 continue
@@ -562,7 +642,7 @@ class ResolveTransportDomains(PassBase):
 
         def select(clamp, route):
             _assign(clamp, candidates[route])
-            clamp.meta[CLAMP_FAKE_QUANTIZE] = route[1]
+            _set_clamp_effect(clamp, source, candidates[route], route[1])
 
         source = _arg(node, 0).meta[QPARAM_KEY]
         direct = {

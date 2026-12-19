@@ -25,10 +25,16 @@ from tico.quantization.passes.resolve_transport_domains import ResolveTransportD
 from tico.utils.passes import PassManager
 
 
-def export_basic(model, inputs, *, optimize=True) -> CircleDocument:
+def export_basic(model, inputs, *, optimize=True, inspect_plan=None) -> CircleDocument:
     resolver = ResolveTransportDomains(basic_plan=True)
     run = PassManager.run
     scheduled = []
+
+    def capture(ep, observations):
+        plan = ResolveTransportDomains.plan_basic(ep, observations)
+        if inspect_plan is not None and plans.call_count == 1:
+            inspect_plan(observations, plan)
+        return plan
 
     def track_bundle(manager, ep):
         run(manager, ep)
@@ -41,7 +47,7 @@ def export_basic(model, inputs, *, optimize=True) -> CircleDocument:
             "tico.utils.convert.ResolveTransportDomains", return_value=resolver
         ) as factory,
         patch.object(resolver, "call", wraps=resolver.call) as calls,
-        patch.object(resolver, "plan_basic", wraps=resolver.plan_basic) as plans,
+        patch.object(resolver, "plan_basic", side_effect=capture) as plans,
         patch.object(
             ResolveTransportDomains,
             "_forward_known_domains",

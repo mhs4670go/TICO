@@ -280,6 +280,9 @@ For quantized Clamp endpoints, export distinguishes scalar and tensor fake
 quantization from explicit Quantize. A generated Circle transport conversion
 rounds FLOAT32 ties away from zero for both dynamic operands and folded
 constants. A directly evaluated Torch Quantize can instead round ties to even.
+Some scalar Clamps use comparisons and `SELECT_V2` when requantization
+would merge a clipped value with a distinct interior value. Check that the
+target backend supports these operators for the exported input dtypes.
 See the [transport and rounding rules](../../docs/design.md#56-conditional-quantization-bundle).
 
 ## Python PTQ configuration

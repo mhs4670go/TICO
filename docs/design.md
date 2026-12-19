@@ -448,6 +448,25 @@ Folding a generated transport adapter uses that same Circle rule. Evaluating
 an original constant Quantize still runs the Torch operation. Their cache
 entries are separate even when the input and qparams coincide.
 
+For scalar Clamp, the resolver checks the actual FLOAT32 values on both
+sides of each endpoint. An input immediately below a lower bound can round
+above its encoded code. Conversely, an interior tie can round past the upper
+code. An integer min/max on the converted tensor cannot recover that
+distinction. In such cases the resolver records thresholds in the original
+input domain. Legalization emits comparisons on the input and SELECT_V2
+with the original quantizer's endpoint codes and the converted interior.
+Finding a threshold takes a binary search over the input code range. FP32
+layout inputs retain their external dtype and can be compared directly.
+
+A scalar Clamp observed immediately after a Concat of clamped operands
+can conceal an earlier endpoint inside the joined range. For inputs on the
+same per-tensor affine grid, the resolver can compose the outer bounds on
+each operand through value-preserving layouts. Other consumers retain
+their own bounds. Explicit Q/DQ, padding and mixed-grid conversions stop
+this propagation. The shared resolver exposes the composed operands to
+its existing route selection. The internal plan records the bounds on the
+individual observer paths.
+
 For internal correctness tests, `ResolveTransportDomains(basic_plan=True)`
 plans static per-tensor affine Clamp and Concat paths independently per
 observer. It collects anchors and requests in `transport_analysis.py`, then

@@ -29,7 +29,11 @@ from torch.export import ExportedProgram
 from torch.fx import Node
 
 from tico.passes import ops
-from tico.quantization.passes.legalize_quantized_clamp import clamp_observers
+from tico.quantization.passes.legalize_quantized_clamp import (
+    clamp_guards,
+    clamp_observers,
+    ClampGuard,
+)
 from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
     FLOAT_EMBEDDING,
@@ -76,6 +80,18 @@ class PathAnalysis:
     ranges: dict[Node, _Range]
     bounds: dict[Node, _Bounds]
     composed: dict[Node, Node]
+    # For a private observation of a joined value, apply the final scalar
+    # bounds on the individual operands. None means the join now suffices.
+    distributed: dict[_Path, _Bounds | None]
+
+    def limits(self, path: _Path) -> _Bounds | None:
+        return self.distributed.get(path, self.bounds.get(path[0]))
+
+    def bypass(self, path: _Path) -> bool:
+        node, observer = path
+        return (path in self.distributed and self.distributed[path] is None) or (
+            observer is not None and self.composed.get(observer) is node
+        )
 
 
 def _extent(domain: QuantParam) -> _Range | None:
@@ -114,6 +130,8 @@ def analyze_paths(ep: ExportedProgram, facts: TransportAnalysis) -> PathAnalysis
     bounds: dict[Node, _Bounds] = {}
     ranges: dict[Node, _Range] = {}
     composed: dict[Node, Node] = {}
+    joined: dict[Node, tuple[Node, ...]] = {}
+    distributed: dict[_Path, _Bounds | None] = {}
     # Only a scalar Clamp followed by value-preserving layout can supply
     # an endpoint proof here. A lossy concat or Q/DQ ends this chain.
     clipped: dict[Node, Node] = {}
@@ -164,6 +182,26 @@ def analyze_paths(ep: ExportedProgram, facts: TransportAnalysis) -> PathAnalysis
                 and data[0] in clipped
             ):
                 clipped[node] = clipped[data[0]]
+            if node not in facts.anchors:
+                if node.target == _CAT and all(src in clipped for src in data):
+                    # Distribute only across a copy. Do not cross an explicit
+                    # quantizer, a mixed-grid fallback, padding or an MX edge.
+                    leaves = tuple(dict.fromkeys(clipped[src] for src in data))
+                    origins = [facts.anchors.get(inputs[n][0]) for n in leaves]
+                    if all(
+                        d is not None
+                        and d.dtype in ("uint8", "int16")
+                        and d.quantized_dimension is None
+                        and origins[0] is not None
+                        and same_domain(d, origins[0])
+                        for d in origins
+                    ):
+                        joined[node] = leaves
+                elif (
+                    node.target not in (_CAT, torch.ops.aten.constant_pad_nd.default)
+                    and data[0] in joined
+                ):
+                    joined[node] = joined[data[0]]
             if node not in facts.anchors and all(src in ranges for src in data):
                 left = min(ranges[src][0] for src in data)
                 right = max(ranges[src][1] for src in data)
@@ -191,7 +229,24 @@ def analyze_paths(ep: ExportedProgram, facts: TransportAnalysis) -> PathAnalysis
             continue
         through = node not in facts.anchors and node.target not in ops.aten.clamp
         for src in inputs[node]:
-            if node in composed:
+            if (
+                node in bounds
+                and src in joined
+                and node not in raw
+                and all(
+                    q in observers and observers[q].source is node
+                    for q in demands.get(node, ())
+                )
+            ):
+                # This consumer sees one original quantizer after the join.
+                # Compose its bounds before that rounding, independently on
+                # each operand. Other users of the join retain their own paths.
+                for q in demands.get(node, ()):
+                    distributed[node, q] = None
+                    for inner in joined[src]:
+                        distributed[inner, q] = _compose(bounds[inner], bounds[node])
+                    demands.setdefault(src, {})[q] = None
+            elif node in composed:
                 demands.setdefault(src, {})[node] = None
             else:
                 if node in raw or not through:
@@ -241,6 +296,7 @@ def analyze_paths(ep: ExportedProgram, facts: TransportAnalysis) -> PathAnalysis
         ranges,
         bounds,
         composed,
+        distributed,
     )
 
 
@@ -253,6 +309,7 @@ class Decision:
     bounds: _Bounds | None = None
     after: QuantParam | None = None
     bypass: bool = False
+    guards: tuple[ClampGuard, ...] = ()
 
     @property
     def output(self) -> QuantParam | None:
@@ -365,6 +422,16 @@ def _concat(node, observer, edges, analysis, domains, exact, ranges):
 def _clamp(ep, analysis, node, observer, source, exact, extent):
     request = analysis.observers[observer] if observer is not None else None
     if source is None:
+        # A floating layout need not change the input ABI. Convert on the
+        # private edge so the original observer still encodes the bounds.
+        if (
+            request is not None
+            and request.dequantize is not None
+            and request.domain.dtype in ("uint8", "int16")
+            and request.domain.quantized_dimension is None
+            and node in analysis.bounds
+        ):
+            return request.domain, request.from_fake_quantize
         return None, None
     if is_mx_dtype(source.dtype):
         if node in analysis.raw:
@@ -425,7 +492,7 @@ def _preserves(ep, analysis, node, request, source, exact, extent, execution, fa
         routes,
         from_fake=fake,
         reachable=extent,
-        bounds=analysis.bounds.get(node),
+        bounds=analysis.limits((node, request.quantize if request else None)),
     )
     return result is not None and (result[0] if request is None else route in result[1])
 
@@ -464,7 +531,7 @@ def _edge(node, observer, analysis):
 
 
 def _input_paths(node, observer, analysis):
-    if node.target in ops.aten.clamp:
+    if node.target in ops.aten.clamp and (node, observer) not in analysis.distributed:
         observer = node if node in analysis.composed else None
     return tuple(_edge(src, observer, analysis) for src in analysis.inputs[node])
 
@@ -492,6 +559,17 @@ def _record_storage(path, decision, exact, ranges):
     extent = _extent(decision.output)
     if extent is None:
         return
+    if (
+        clamp
+        and decision.after is None
+        and path[1] is None
+        and decision.bounds is not None
+        and first in ranges
+    ):
+        # A successful raw Clamp proof preserves the actual clipped range.
+        # Do not widen a repeated operand back to the full storage dtype.
+        lo, hi = ranges[first]
+        extent = _clip(lo, decision.bounds), _clip(hi, decision.bounds)
     if decision.after is None and not clamp and (not decision.convert or path in exact):
         if node.target != _CAT:
             exact[path] = exact.get(first, {})
@@ -533,7 +611,7 @@ def plan_paths(ep: ExportedProgram, analysis: PathAnalysis) -> BasicPlan:
                     ranges[path] = analysis.ranges[node]
                 continue
 
-            bypass = observer is not None and analysis.composed.get(observer) is node
+            bypass = analysis.bypass(path)
             clamp = node.target in ops.aten.clamp and not bypass
             edges = _input_paths(node, observer, analysis)
             domains = [paths[edge].output for edge in edges]
@@ -594,9 +672,14 @@ def plan_paths(ep: ExportedProgram, analysis: PathAnalysis) -> BasicPlan:
                 edges,
                 convert,
                 fake,
-                analysis.bounds.get(node),
+                analysis.limits(path),
                 after,
                 bypass,
+                (
+                    clamp_guards(source, domain, analysis.limits(path), fake)
+                    if clamp
+                    else ()
+                ),
             )
             paths[path] = decision
             _record_storage(path, decision, exact, ranges)
@@ -660,12 +743,12 @@ def validate_plan(ep: ExportedProgram, analysis: PathAnalysis, plan: BasicPlan) 
             if extent is not None:
                 ranges[path] = extent
             continue
-        bypass = observer is not None and analysis.composed.get(observer) is node
+        bypass = analysis.bypass(path)
         clamp = node.target in ops.aten.clamp and not bypass
         expected = _input_paths(node, observer, analysis)
         if (
             decision.inputs != expected
-            or decision.bounds != analysis.bounds.get(node)
+            or decision.bounds != analysis.limits(path)
             or decision.bypass != bypass
         ):
             raise ValueError(f"Changed source or bounds at {node} for {observer}")
@@ -682,9 +765,9 @@ def validate_plan(ep: ExportedProgram, analysis: PathAnalysis, plan: BasicPlan) 
                 or all(src is not None and same_domain(src, storage) for src in domains)
             ):
                 exact[path] = proof
-        if clamp and domains[0] is not None:
+        if clamp:
             request = analysis.observers.get(observer) if observer is not None else None
-            if is_mx_dtype(domains[0].dtype):
+            if domains[0] is None or is_mx_dtype(domains[0].dtype):
                 valid = (decision.domain, decision.from_fake) == _clamp(
                     ep, analysis, node, observer, domains[0], {}, None
                 )
@@ -700,7 +783,9 @@ def validate_plan(ep: ExportedProgram, analysis: PathAnalysis, plan: BasicPlan) 
                     decision.domain,
                     decision.from_fake,
                 )
-            if not valid:
+            if not valid or decision.guards != clamp_guards(
+                domains[0], decision.domain, decision.bounds, decision.from_fake
+            ):
                 raise ValueError(
                     f"Invalid Clamp effect at {node} for {observer}: {decision.domain}"
                 )

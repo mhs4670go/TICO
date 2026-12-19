@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Any, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import torch.fx
@@ -50,6 +50,13 @@ from tico.utils.validate_args_kwargs import ClampArgs
 # carries no quantizer, and keeps the default offline bound encoding.
 QuantizeRoute = tuple[TensorDomain, bool | None]
 CLAMP_FAKE_QUANTIZE = "_clamp_fake_quantize"
+CLAMP_GUARDS = "_clamp_guards"
+
+
+class ClampGuard(NamedTuple):
+    lower: bool
+    threshold: int | float
+    code: int
 
 
 _SUPPORTED_DTYPES: dict[str, torch.dtype] = {
@@ -275,6 +282,110 @@ def _quantize_real_bound(
     quantized = torch.round(real / scale) + zero_point
     quantized = torch.clamp(quantized, min=qmin, max=qmax)
     return quantized.to(dtype=dtype)
+
+
+def clamp_guards(source, destination, bounds, from_fake) -> tuple[ClampGuard, ...]:
+    """Find scalar tails that cannot be separated after requantization.
+
+    The converted codes are monotone, so the two codes straddling each
+    FLOAT32 bound suffice. A clipped code can round past the encoded bound,
+    or clamping the converted codes can change an interior tie. In either
+    case select the endpoint on the original input grid instead.
+    """
+    if (
+        from_fake is None
+        or bounds is None
+        or destination.dtype not in _SUPPORTED_DTYPES
+    ):
+        return ()
+    if source is None:
+        # Every FLOAT32 value is possible, including the bound itself.
+        # Selection stays in the original precision with an FP32 input.
+        guards = []
+        needed = False
+        for lower, limit in zip((True, False), bounds):
+            if limit is None:
+                continue
+            bound = torch.tensor(limit, dtype=torch.float32)
+            code = int(_request_codes(bound, destination, from_fake=from_fake))
+            guards.append(ClampGuard(lower, float(bound), code))
+            needed |= code != int(circle_codes(bound, destination))
+        return tuple(guards) if needed else ()
+    if (
+        source.dtype not in _SUPPORTED_DTYPES
+        or source.quantized_dimension is not None
+        or _same_quantization_domain(source, destination)
+    ):
+        return ()
+    step, zero, low, high, _ = _validate_qparam(source, context="Clamp input")
+    scale = torch.tensor(step, dtype=torch.float32)
+    guards = []
+    needed = False
+    for lower, limit in zip((True, False), bounds):
+        if limit is None:
+            continue
+        bound = torch.tensor(limit, dtype=torch.float32)
+        code = int(_request_codes(bound, destination, from_fake=from_fake))
+        # First input strictly above the lower endpoint, or at/above the
+        # upper endpoint. Search the discrete source lattice, never a tensor.
+        left, right = low, high + 1
+        while left < right:
+            mid = (left + right) // 2
+            value = (mid - zero) * scale
+            below = value <= bound if lower else value < bound
+            if below:
+                left = mid + 1
+            else:
+                right = mid
+        cutoff = left - 1 if lower else left
+        if not low <= cutoff <= high:
+            continue
+        guards.append(ClampGuard(lower, cutoff, code))
+        other = cutoff + (1 if lower else -1)
+        samples = (torch.tensor([cutoff, other], dtype=torch.float32) - zero) * scale
+        tail, interior = circle_codes(samples, destination).tolist()
+        needed |= tail > code if lower else tail < code
+        if low <= other <= high:
+            needed |= interior < code if lower else interior > code
+    return tuple(guards) if needed else ()
+
+
+def _select_clipped_codes(ep, node, converted, destination, guards):
+    """Use the pre-conversion grid for comparison and the output grid for data."""
+    assert (
+        converted.target == torch.ops.quantized_decomposed.quantize_per_tensor.default
+    )
+    source = converted.args[0]
+    original = source.meta.get(QPARAM_KEY)
+    graph = node.graph
+
+    def scalar(value, domain):
+        dtype = torch.float32 if domain is None else _SUPPORTED_DTYPES[domain.dtype]
+        tensor = torch.tensor(value, dtype=dtype)
+        literal = add_placeholder(ep, tensor, prefix=f"{node.name}_threshold_")
+        if domain is not None:
+            literal.meta[QPARAM_KEY] = _copy_qparam(domain)
+        return literal
+
+    result = converted
+    for lower, threshold, code in guards:
+        compare = torch.ops.aten.le.Tensor if lower else torch.ops.aten.ge.Tensor
+        cutoff = scalar(threshold, original)
+        value = scalar(code, destination)
+        with graph.inserting_before(node):
+            mask = graph.call_function(compare, (source, cutoff))
+            mask.meta["val"] = torch.empty_like(source.meta["val"], dtype=torch.bool)
+            result = graph.call_function(
+                torch.ops.aten.where.self, (mask, value, result)
+            )
+            result.meta["val"] = converted.meta["val"]
+            result.meta[QPARAM_KEY] = _copy_qparam(destination)
+        if "nn_module_stack" in node.meta:
+            for created in (mask, cutoff, value, result):
+                created.meta["nn_module_stack"] = copy.deepcopy(
+                    node.meta["nn_module_stack"]
+                )
+    node.replace_all_uses_with(result, propagate_meta=False)
 
 
 def clamp_observers(
@@ -525,6 +636,14 @@ class LegalizeQuantizedClamp(PassBase):
                 qparam,
             )
             modified |= canonical_input is not input_node
+
+            guards = node.meta.get(CLAMP_GUARDS)
+            if guards:
+                _select_clipped_codes(
+                    exported_program, node, canonical_input, qparam, guards
+                )
+                modified = True
+                continue
 
             min_value, min_modified = _legalize_bound(
                 exported_program,
