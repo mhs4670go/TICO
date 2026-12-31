@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 from tico.quantization.config.llama_attention import get_llama_attention_options
 from tico.quantization.config.ptq import ExportMode, PTQConfig
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.llama.cache import LayerCacheView
 from tico.quantization.wrapq.wrappers.llama.export_adapters import (
     LlamaDecoderLayerDecodeExportAdapter,
     LlamaDecoderLayerPrefillExportAdapter,
@@ -207,30 +208,12 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
             pre_negated_sin=self.attn_options.rope == "pre_negated_sin",
         )
 
-    def _get_past_len(
-        self,
-        past_key_value: Optional[Cache | Tuple[torch.Tensor, torch.Tensor]],
-    ) -> int:
-        """
-        Return the cached sequence length for this layer.
-        """
-        if past_key_value is None:
-            return 0
-        if isinstance(past_key_value, Cache):
-            return past_key_value.get_seq_length()
-
-        past_k, past_v = past_key_value
-        if past_k is None or past_v is None:
-            return 0
-
-        return int(past_k.shape[2])
-
     def _normalize_position_embeddings(
         self,
         *,
         hidden_states: torch.Tensor,
         position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]],
-        past_key_value: Optional[Cache | Tuple[torch.Tensor, torch.Tensor]],
+        past_len: int,
         position_ids: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
@@ -243,7 +226,7 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
                     "Provide explicit RoPE tensors for custom static positions."
                 )
             cos, sin = prepared.rope(
-                self._get_past_len(past_key_value),
+                past_len,
                 hidden_states.size(1),
                 device=hidden_states.device,
                 dtype=hidden_states.dtype,
@@ -254,7 +237,6 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
                     "Static layer export requires explicit RoPE or prepared_static_export()."
                 )
             if position_ids is None:
-                past_len = self._get_past_len(past_key_value)
                 position_ids = torch.arange(
                     past_len,
                     past_len + hidden_states.size(1),
@@ -276,7 +258,7 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
         *,
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor],
-        past_key_value: Optional[Cache | Tuple[torch.Tensor, torch.Tensor]],
+        past_len: int,
         device: torch.device,
     ) -> torch.Tensor:
         """
@@ -288,7 +270,6 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
         - additive mask: use as-is.
         """
         q_len = hidden_states.size(1)
-        past_len = self._get_past_len(past_key_value)
         k_len = past_len + q_len
 
         if attention_mask is None:
@@ -353,24 +334,32 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
         cache_position: Optional[torch.Tensor] = None,
         position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         return_type: Optional[str] = None,
+        _cache_view: Optional[LayerCacheView] = None,
         **kwargs,
     ):
         """
         Run the quantized decoder layer.
         """
+        if _cache_view is None:
+            attention = cast("QuantLlamaAttention", self.self_attn.wrapped)
+            _cache_view = attention.cache_view(
+                past_key_value,
+                batch_size=hidden_states.size(0),
+                append_length=hidden_states.size(1) if use_cache else 0,
+            )
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
 
         attention_mask = self._normalize_attention_mask(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
-            past_key_value=past_key_value,
+            past_len=_cache_view.retained_length,
             device=hidden_states.device,
         )
         position_embeddings = self._normalize_position_embeddings(
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
-            past_key_value=past_key_value,
+            past_len=_cache_view.seen_length,
             position_ids=position_ids,
         )
 
@@ -381,6 +370,7 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
             past_key_value=past_key_value,
             use_cache=use_cache,
             cache_position=cache_position,
+            _cache_view=_cache_view,
             **kwargs,
         )
 

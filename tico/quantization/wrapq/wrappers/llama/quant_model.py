@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 from tico.quantization.config.llama_attention import get_llama_attention_options
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.llama.cache import LayerCacheView, raw_layer_kv
 from tico.quantization.wrapq.wrappers.llama.position import (
     build_causal_mask,
     combine_binary_attention_mask,
@@ -252,54 +253,20 @@ class QuantLlamaModel(QuantModuleBase):
         if callable(to_legacy_cache):
             return to_legacy_cache()
 
-        key_cache = getattr(cache, "key_cache", None)
-        value_cache = getattr(cache, "value_cache", None)
-        if key_cache is not None and value_cache is not None:
-            out = []
-            n = min(len(key_cache), len(value_cache))
-            for i in range(n):
-                k = key_cache[i]
-                v = value_cache[i]
-                if k is None or v is None:
-                    break
-                out.append((k, v))
-            return tuple(out)
-
-        layers = getattr(cache, "layers", None)
-        if layers is not None:
-            out = []
-            for layer in layers:
-                if layer is None:
-                    break
-
-                if isinstance(layer, tuple) and len(layer) >= 2:
-                    k, v = layer[0], layer[1]
-                    if k is None or v is None:
-                        break
-                    out.append((k, v))
-                    continue
-
-                found = False
-                for k_name, v_name in (
-                    ("keys", "values"),
-                    ("key", "value"),
-                    ("k", "v"),
-                ):
-                    k = getattr(layer, k_name, None)
-                    v = getattr(layer, v_name, None)
-                    if k is not None and v is not None:
-                        out.append((k, v))
-                        found = True
-                        break
-
-                if not found:
-                    break
-
-            return tuple(out)
-
-        raise RuntimeError(
-            f"Cache does not support legacy conversion: type={type(cache)}"
-        )
+        slots = getattr(cache, "layers", None)
+        if slots is None:
+            slots = getattr(cache, "key_cache", None)
+        if slots is None:
+            raise RuntimeError(
+                f"Cache does not support legacy conversion: type={type(cache)}"
+            )
+        out = []
+        for i in range(len(slots)):
+            pair = raw_layer_kv(cache, i)
+            if pair is None or pair[0] is None or pair[1] is None:
+                break
+            out.append(pair)
+        return tuple(out)
 
     def _normalize_past_key_values(
         self,
@@ -310,7 +277,7 @@ class QuantLlamaModel(QuantModuleBase):
         batch_size: int,
         query_length: int,
         attention_mask: Optional[torch.Tensor],
-    ) -> tuple[Optional[Cache], bool, int]:
+    ) -> tuple[Optional[Cache], bool, list[LayerCacheView]]:
         """
         Normalize cache input into an HF cache object.
 
@@ -326,12 +293,11 @@ class QuantLlamaModel(QuantModuleBase):
             A tuple of:
                 - normalized cache object or None
                 - whether the output cache should be converted back to legacy form
-                - occupied length shared by the active layers before any update
+                - validated views in decoder order, before any update
         """
         if past_key_values is None:
-            if use_cache:
-                return self._make_empty_cache(), False, 0
-            return None, False, 0
+            cache = self._make_empty_cache() if use_cache else None
+            return cache, False, [LayerCacheView() for _ in active_layers]
 
         # A decoder updates its HF cache in place. Check every active layer before
         # the first update, including legacy pairs before HF converts them.
@@ -344,7 +310,7 @@ class QuantLlamaModel(QuantModuleBase):
             and not is_binary_attention_mask(attention_mask)
             else None
         )
-        common_length = 0
+        views: list[LayerCacheView] = []
         for idx, layer in enumerate(active_layers):
             layer_input: Optional[Cache | tuple[torch.Tensor, torch.Tensor]]
             if isinstance(past_key_values, Cache):
@@ -355,34 +321,31 @@ class QuantLlamaModel(QuantModuleBase):
                 layer_input = None
             decoder = cast("QuantLlamaDecoderLayer", layer.wrapped)
             attention = cast("QuantLlamaAttention", decoder.self_attn.wrapped)
-            pair = attention.validate_cache_input(layer_input, batch_size=batch_size)
-            length = attention.validate_cache_length(
-                layer_input, pair, append_length=query_length if use_cache else 0
+            view = attention.cache_view(
+                layer_input,
+                batch_size=batch_size,
+                append_length=query_length if use_cache else 0,
             )
             if idx == 0:
-                common_length = length
                 if mask_width is None:
-                    mask_width = length + query_length
-            elif length != common_length:
+                    mask_width = view.seen_length + query_length
+            elif view.seen_length != views[0].seen_length:
                 raise ValueError(
-                    f"Llama cache layer {idx} has occupied length {length}, "
-                    f"expected {common_length} to match layer 0."
+                    f"Llama cache layer {idx} has occupied length {view.seen_length}, "
+                    f"expected {views[0].seen_length} to match layer 0."
                 )
-            if isinstance(layer_input, Cache):
-                # A sliding layer can report the same position as a full layer
-                # while retaining fewer keys. Check the prefix attention reads.
-                visible = min(length, pair[0].size(2) if pair is not None else 0)
-                if visible + query_length != mask_width:
-                    raise ValueError(
-                        f"Llama cache layer {idx} needs {visible + query_length} "
-                        f"key positions but the shared mask has width {mask_width}."
-                    )
+            if view.retained_length + query_length != mask_width:
+                raise ValueError(
+                    f"Llama cache layer {idx} needs {view.retained_length + query_length} "
+                    f"key positions but the shared mask has width {mask_width}."
+                )
+            views.append(view)
 
         if isinstance(past_key_values, Cache):
-            return past_key_values, False, common_length
+            return past_key_values, False, views
 
         active_pairs = past_key_values[: len(active_layers)]
-        return self._legacy_to_cache(active_pairs), True, common_length
+        return self._legacy_to_cache(active_pairs), True, views
 
     def _format_output_cache(
         self,
@@ -554,7 +517,7 @@ class QuantLlamaModel(QuantModuleBase):
             inputs_embeds = self.embed_tokens(input_ids)
 
         active_layers = self.layers[: self.config.num_hidden_layers]
-        cache, return_legacy_cache, past_seen_tokens = self._normalize_past_key_values(
+        cache, return_legacy_cache, views = self._normalize_past_key_values(
             past_key_values,
             active_layers=active_layers,
             use_cache=bool(use_cache),
@@ -563,6 +526,9 @@ class QuantLlamaModel(QuantModuleBase):
             attention_mask=attention_mask,
         )
 
+        past_seen_tokens = views[0].seen_length if views else 0
+        # Release each borrowed buffer as its layer advances the cache.
+        views.reverse()
         if cache_position is None:
             cache_position = torch.arange(
                 past_seen_tokens,
@@ -626,9 +592,7 @@ class QuantLlamaModel(QuantModuleBase):
                 use_cache=use_cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
-                # Reuse the validated prefix instead of synchronizing a device
-                # length again in every attention layer.
-                _validated_cache_length=past_seen_tokens,
+                _cache_view=views.pop(),
                 **decoder_kwargs,
             )
 

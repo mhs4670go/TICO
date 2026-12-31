@@ -18,7 +18,7 @@ from typing import cast, Literal, Optional, Tuple, TYPE_CHECKING
 import torch
 import torch.nn as nn
 
-from transformers.cache_utils import Cache, DynamicCache
+from transformers.cache_utils import Cache
 
 if TYPE_CHECKING:
     from transformers.models.llama.modeling_llama import LlamaAttention
@@ -38,6 +38,11 @@ from tico.quantization.wrapq.utils.linear_folding import (
     _REUSED_WEIGHT_QPARAM_SCALE_MULTIPLIER_ATTR,
 )
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.llama.cache import (
+    LayerCacheView,
+    LayerKV,
+    read_layer_cache,
+)
 from tico.quantization.wrapq.wrappers.llama.export_adapters import (
     LlamaAttentionDecodeExportAdapter,
     LlamaAttentionPrefillExportAdapter,
@@ -52,7 +57,6 @@ from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 CacheOutputMode = Literal["present", "delta"]
-LayerKV = Tuple[torch.Tensor, torch.Tensor]
 
 
 def _clone_projection_with_scale(module: nn.Module, scale: torch.Tensor) -> nn.Module:
@@ -368,213 +372,21 @@ class QuantLlamaAttention(QuantModuleBase):
             self.obs_present_value.fake_quant(key_value[1]),
         )
 
-    @staticmethod
-    def _get_layer_kv_from_cache(cache: Cache, layer_idx: int) -> Optional[LayerKV]:
-        """Read the raw layer allocation without slicing or modifying the cache."""
-        key_cache = getattr(cache, "key_cache", None)
-        value_cache = getattr(cache, "value_cache", None)
-        if key_cache is not None and value_cache is not None:
-            if layer_idx >= len(key_cache) and layer_idx >= len(value_cache):
-                return None
-            if layer_idx >= len(key_cache) or layer_idx >= len(value_cache):
-                raise ValueError("Llama cache requires both key and value tensors.")
-            return key_cache[layer_idx], value_cache[layer_idx]
-
-        layers = getattr(cache, "layers", None)
-        if layers is not None:
-            if layer_idx >= len(layers):
-                return None
-
-            layer_cache = layers[layer_idx]
-            if layer_cache is None:
-                raise ValueError(f"Llama cache layer {layer_idx} has no storage slot.")
-            if isinstance(layer_cache, (list, tuple)) and len(layer_cache) >= 2:
-                return layer_cache[0], layer_cache[1]
-
-            for k_name, v_name in (
-                ("keys", "values"),
-                ("key", "value"),
-                ("k", "v"),
-            ):
-                if hasattr(layer_cache, k_name) and hasattr(layer_cache, v_name):
-                    k, v = getattr(layer_cache, k_name), getattr(layer_cache, v_name)
-                    if getattr(layer_cache, "is_initialized", False) and (
-                        k is None or v is None
-                    ):
-                        raise ValueError(
-                            f"Llama cache layer {layer_idx} is initialized without both buffers."
-                        )
-                    return k, v
-
-        # Older HF cache implementations expose indexing or legacy conversion.
-        try:
-            layer_cache = cache[layer_idx]  # type: ignore[index]
-        except (TypeError, KeyError, IndexError, NotImplementedError):
-            layer_cache = None
-
-        if isinstance(layer_cache, tuple) and len(layer_cache) >= 2:
-            return layer_cache[0], layer_cache[1]
-
-        to_legacy_cache = getattr(cache, "to_legacy_cache", None)
-        if callable(to_legacy_cache):
-            legacy_cache = to_legacy_cache()
-            if legacy_cache is None or layer_idx >= len(legacy_cache):
-                return None
-            layer_cache = legacy_cache[layer_idx]
-            if layer_cache is None:
-                return None
-            if isinstance(layer_cache, tuple) and len(layer_cache) >= 2:
-                return layer_cache[0], layer_cache[1]
-
-        raise RuntimeError(
-            "Unsupported Cache layout. "
-            f"type={type(cache)}, layer_idx={layer_idx}, "
-            f"has_key_cache={hasattr(cache, 'key_cache')}, "
-            f"has_value_cache={hasattr(cache, 'value_cache')}, "
-            f"has_layers={hasattr(cache, 'layers')}, "
-            f"has_to_legacy_cache={hasattr(cache, 'to_legacy_cache')}"
-        )
-
-    def validate_cache_input(
+    def cache_view(
         self,
         past_key_value: Optional[Cache | LayerKV],
         *,
         batch_size: int,
-    ) -> Optional[LayerKV]:
-        """Check the raw allocation without reading device lengths or changing state."""
-        if past_key_value is None:
-            return None
-        if isinstance(past_key_value, (tuple, list)):
-            if len(past_key_value) != 2:
-                raise ValueError("Llama cache must contain exactly a key and a value.")
-            past_k, past_v = past_key_value
-        else:
-            if self.layer_idx is None:
-                raise RuntimeError(
-                    "layer_idx must be set to extract per-layer KV from an HF Cache."
-                )
-            pair = self._get_layer_kv_from_cache(past_key_value, self.layer_idx)
-            if pair is None:
-                return None
-            past_k, past_v = pair
-            # DynamicCache represents reserved slots with paired empty lists
-            # (older HF) or flat tensors. The length check below still requires
-            # zero history. Static allocations must always pass the shape check.
-            if isinstance(past_key_value, DynamicCache) and (
-                (
-                    isinstance(past_k, list)
-                    and isinstance(past_v, list)
-                    and not past_k
-                    and not past_v
-                )
-                or (
-                    isinstance(past_k, torch.Tensor)
-                    and isinstance(past_v, torch.Tensor)
-                    and past_k.shape == past_v.shape == (0,)
-                )
-            ):
-                return None
-
-        if past_k is None and past_v is None:
-            return None
-        if not isinstance(past_k, torch.Tensor) or not isinstance(past_v, torch.Tensor):
-            raise ValueError("Llama cache requires both key and value tensors.")
-
-        # The unrolled layout indexes only the configured KV heads, so extra
-        # heads would otherwise be silently ignored on the delta-output path.
-        if (
-            past_k.ndim != 4
-            or past_v.shape != past_k.shape
-            or past_k.size(0) != batch_size
-            or past_k.size(1) != self.num_kv_heads
-            or past_k.size(3) != self.head_dim
-        ):
-            raise ValueError(
-                "Llama cache key and value must have matching shapes "
-                f"({batch_size}, {self.num_kv_heads}, past_length, {self.head_dim}), "
-                f"got {tuple(past_k.shape)} and {tuple(past_v.shape)}."
-            )
-
-        return past_k, past_v
-
-    def validate_cache_length(
-        self,
-        past_key_value: Optional[Cache | LayerKV],
-        pair: Optional[LayerKV],
-        *,
-        append_length: int,
-    ) -> int:
-        """Check the occupied prefix and any pending write without mutating HF state."""
-        allocated = self._get_past_len(pair)
-        if not isinstance(past_key_value, Cache):
-            return allocated
-
-        assert self.layer_idx is not None
-
-        def read_length(getter):
-            try:
-                return getter(self.layer_idx)
-            except TypeError:
-                # Older HF versions use a single length for all layers.
-                return getter()
-
-        length = int(read_length(past_key_value.get_seq_length))
-        layers = getattr(past_key_value, "layers", None)
-        layer = (
-            layers[self.layer_idx]
-            if layers is not None and self.layer_idx < len(layers)
-            else None
+        append_length: int = 0,
+    ) -> LayerCacheView:
+        return read_layer_cache(
+            past_key_value,
+            layer_idx=self.layer_idx,
+            batch_size=batch_size,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            append_length=append_length,
         )
-        sliding = getattr(layer, "is_sliding", False)
-        # Rolling layers can have more history than retained keys. A static
-        # window still needs its full physical allocation for roll/copy.
-        if length < 0 or (length > allocated and (not sliding or pair is None)):
-            raise ValueError(
-                f"Llama cache layer {self.layer_idx} has occupied length {length} "
-                f"outside its allocation of {allocated}."
-            )
-        if sliding:
-            window = getattr(layer, "max_cache_len", None)
-            if pair is not None and window is not None and allocated != window:
-                raise ValueError(
-                    f"Llama cache layer {self.layer_idx} has allocation {allocated} "
-                    f"for a static sliding window of {window}."
-                )
-            return length
-        if not append_length:
-            return length
-
-        # A missing layer can report unlimited capacity or fail a capacity
-        # lookup on older HF versions. Check whether update can create it first.
-        if layers is not None and self.layer_idx >= len(layers):
-            factory = getattr(past_key_value, "layer_class_to_replicate", None)
-            append_layers = getattr(past_key_value, "append_new_layers", None)
-            if factory is not None or callable(append_layers):
-                return length
-            raise ValueError(
-                f"Llama cache has no writable slot for layer {self.layer_idx}."
-            )
-
-        # A lazily initialized StaticCache has a capacity even before its first
-        # allocation. HF can advance the length counter before a write fails.
-        if isinstance(past_key_value, DynamicCache):
-            return length
-        get_limit = getattr(past_key_value, "get_max_length", None)
-        if get_limit is None:
-            get_limit = getattr(past_key_value, "get_max_cache_shape", None)
-        capacity = read_length(get_limit) if callable(get_limit) else None
-        # Dynamic caches can grow. A fixed cache with allocated buffers must
-        # fit the write in both the declared capacity and the actual storage.
-        if capacity is None or capacity < 0:
-            return length
-        if pair is not None:
-            capacity = min(capacity, allocated)
-        if length + append_length > capacity:
-            raise ValueError(
-                f"Llama cache layer {self.layer_idx} needs {length + append_length} "
-                f"positions but has capacity {capacity}."
-            )
-        return length
 
     def _normalize_past_key_value(
         self,
@@ -582,28 +394,15 @@ class QuantLlamaAttention(QuantModuleBase):
         *,
         batch_size: int,
         append_length: int = 0,
-        validated_length: Optional[int] = None,
+        view: Optional[LayerCacheView] = None,
     ) -> Optional[LayerKV]:
-        """Select this layer's occupied KV pair before storage quantization."""
-        pair = self.validate_cache_input(past_key_value, batch_size=batch_size)
-        if validated_length is None:
-            validated_length = self.validate_cache_length(
-                past_key_value, pair, append_length=append_length
+        """Apply the storage grid only to the occupied, retained prefix."""
+        if view is None:
+            view = self.cache_view(
+                past_key_value, batch_size=batch_size, append_length=append_length
             )
-        if pair is None:
-            return None
-        past_k, past_v = pair
-
-        if isinstance(past_key_value, Cache):
-            if validated_length == 0:
-                return None
-            past_k = past_k[..., :validated_length, :]
-            past_v = past_v[..., :validated_length, :]
-
-        # The external cache ABI uses new_* storage qparams. CALIB preserves
-        # the supplied values; QUANT enforces S here and converts S to C only
-        # on the subsequent attention branch.
-        return self._apply_storage_grid((past_k, past_v))
+        pair = view.visible_kv()
+        return None if pair is None else self._apply_storage_grid(pair)
 
     def _get_past_len(
         self,
@@ -1144,7 +943,7 @@ class QuantLlamaAttention(QuantModuleBase):
         use_cache: Optional[bool] = False,
         cache_position: Optional[torch.Tensor] = None,
         cache_output_mode: CacheOutputMode = "present",
-        _validated_cache_length: Optional[int] = None,
+        _cache_view: Optional[LayerCacheView] = None,
         **kwargs,
     ):
         """
@@ -1170,7 +969,7 @@ class QuantLlamaAttention(QuantModuleBase):
             past_key_value,
             batch_size=hidden_states.size(0),
             append_length=hidden_states.size(1) if use_cache else 0,
-            validated_length=_validated_cache_length,
+            view=_cache_view,
         )
 
         hidden = self._fq(hidden_states, self.obs_hidden)

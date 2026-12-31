@@ -1302,6 +1302,13 @@ For a non-sliding static layer, the occupied prefix and incoming block must
 fit both the declared capacity and any allocated K/V buffers. A full cache
 can still be read with `use_cache=False`.
 
+The cache adapter provides a read-only `LayerCacheView` for each active layer.
+Its cumulative token count determines RoPE positions. The retained prefix
+determines how many keys attention reads. The physical allocation and the
+declared static capacity bound writes. The model reuses each validated view
+in the decoder and attention without copying the buffers or reading lengths
+again. Standalone decoder layers use their own layer index for these decisions.
+
 Sliding layers can retain fewer keys than their cumulative token count.
 The full model checks that each layer's retained prefix plus the incoming
 tokens matches the shared mask width before writing any layer. An explicit

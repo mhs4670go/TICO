@@ -23,6 +23,7 @@ import torch
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.utils.version import has_transformers_for
+from tico.quantization.wrapq.wrappers.llama.cache import raw_layer_kv
 from tico.quantization.wrapq.wrappers.llama.quant_attention import QuantLlamaAttention
 
 from test.quantization.quant_spec_helpers import make_affine_ptq_config
@@ -96,7 +97,7 @@ class TestLlamaHFCache(unittest.TestCase):
     def _storage(attention, cache):
         if isinstance(cache, tuple):
             return cache
-        storage = attention._get_layer_kv_from_cache(cache, attention.layer_idx)
+        storage = raw_layer_kv(cache, attention.layer_idx)
         assert storage is not None
         length = int(cache.get_seq_length(attention.layer_idx))
         return tuple(tensor[..., :length, :] for tensor in storage)
@@ -178,7 +179,7 @@ class TestLlamaHFCache(unittest.TestCase):
                     )
                 self.assertEqual(int(cache.get_seq_length(1)), length)
                 torch.testing.assert_close(
-                    attention._get_layer_kv_from_cache(cache, 1),
+                    raw_layer_kv(cache, 1),
                     (key, value),
                     atol=0,
                     rtol=0,
@@ -660,6 +661,48 @@ class TestLlamaHFCache(unittest.TestCase):
         torch.testing.assert_close(
             self._snapshot_hf_buffers(cache), before, atol=0, rtol=0
         )
+
+    def test_layer_view_separates_storage_history_and_retained_keys(self):
+        attention, config = self._attention()
+        for kind, sliding, allocated, retained, limit in (
+            ("dynamic", False, 4, 4, None),
+            ("static", False, 8, 4, 8),
+            ("dynamic", True, 2, 2, None),
+            ("static", True, 3, 3, 3),
+        ):
+            with self.subTest(kind=kind, sliding=sliding):
+                cfg = copy(config)
+                if sliding:
+                    cfg.sliding_window = 3
+                    cfg.layer_types = ["sliding_attention"] * 2
+                cache = self._empty_cache(kind, cfg)
+                x = torch.arange(1, 17).view(1, 1, 4, 4).float()
+                cache.update(x, -x, 1, cache_kwargs={"cache_position": torch.arange(4)})
+                before = self._snapshot_hf_buffers(cache)
+                view = attention.cache_view(cache, batch_size=1, append_length=1)
+                self.assertEqual(view.seen_length, 4)
+                self.assertEqual(view.allocated_length, allocated)
+                self.assertEqual(view.retained_length, retained)
+                self.assertEqual(view.capacity, limit)
+                self.assertEqual(view.is_sliding, sliding)
+                keys = x[:, :, -retained:]
+                torch.testing.assert_close(
+                    view.visible_kv(), (keys, -keys), atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    self._snapshot_hf_buffers(cache), before, atol=0, rtol=0
+                )
+
+    def test_model_reuses_each_validated_layer_view(self):
+        from unittest.mock import patch
+
+        model, config = self._full_model()
+        cache = self._empty_cache("static", config)
+        model(input_ids=torch.tensor([[1, 2]]), past_key_values=cache, use_cache=True)
+        with patch.object(cache, "get_seq_length", wraps=cache.get_seq_length) as read:
+            model(input_ids=torch.tensor([[3]]), past_key_values=cache, use_cache=True)
+            self.assertEqual([call.args for call in read.call_args_list], [(0,), (1,)])
+        self.assertEqual([int(cache.get_seq_length(i)) for i in (0, 1)], [3, 3])
 
     def test_invalid_static_slots_rejected_before_any_layer_writes(self):
         model, config = self._full_model()
