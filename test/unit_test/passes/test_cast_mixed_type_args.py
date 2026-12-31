@@ -205,6 +205,74 @@ class CastMixedTypeArgsTest(unittest.TestCase):
         (actual,) = torch.fx.Interpreter(ep.graph_module).run(x)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
+    def test_nondefault_arithmetic_literals_are_materialized_once(self):
+        class Arithmetic(torch.nn.Module):
+            def forward(self, x):
+                return x + 1, torch.ops.aten.sub.Tensor(0.5001, x[0]), x * 2.0001, x**3
+
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float32)
+        x = torch.tensor([1.5, 2.0])
+        model = Arithmetic().eval()
+        ep = torch.export.export(model, (x,))
+        expected = model(x)
+        torch.set_default_dtype(torch.float64)
+
+        strict = CastMixedTypeArgs()
+        before = str(ep.graph)
+        self.assertFalse(strict.call(ep).modified)
+        self.assertEqual(str(ep.graph), before)
+        ep.validate()
+
+        relaxed = CastMixedTypeArgs(preserve_ep_invariant=False)
+        self.assertTrue(relaxed.call(ep).modified)
+        self.assertFalse(relaxed.call(ep).modified)
+        output = next(n for n in ep.graph.nodes if n.op == "output")
+        add, sub, mul, power = output.args[0]
+        for literal in (add.args[1], sub.args[0], mul.args[1]):
+            self.assertIsInstance(literal, torch.Tensor)
+            self.assertEqual(literal.dtype, x.dtype)
+            self.assertEqual(literal.shape, ())
+        self.assertIsInstance(power.args[1], int)
+        actual = torch.fx.Interpreter(ep.graph_module).run(x)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_arithmetic_after_division_preserves_exported_dtype(self):
+        class Divide(torch.nn.Module):
+            offset: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("offset", torch.tensor([3, -5]))
+
+            def forward(self, x):
+                q = x / 2
+                return (
+                    q + 1,
+                    x[0] / 2 + 1.0,
+                    q - 0.5001,
+                    q * 2.0001,
+                    q**2,
+                    q**3,
+                    torch.where((self.offset / 2 + 1) > 0, q, q + q),
+                    x + x,
+                )
+
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float32)
+        x = torch.tensor([3, 4])
+        model = Divide().eval()
+        expected = model(x)
+        for dtype in (torch.float64, torch.float16):
+            with self.subTest(default=dtype):
+                torch.set_default_dtype(torch.float32)
+                ep = torch.export.export(model, (x,))
+                torch.set_default_dtype(dtype)
+                converted = tico.convert_from_exported_program(ep)
+                actual = tuple(torch.from_numpy(v) for v in converted(x))
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                self.assertEqual(torch.get_default_dtype(), dtype)
+
     def test_scalar_numerator_casts_only_the_integer_divisor(self):
         class Divide(torch.nn.Module):
             def forward(self, x, y):
@@ -308,7 +376,14 @@ class CastMixedTypeArgsTest(unittest.TestCase):
     def test_reverse_division_preserves_scalar_multipliers(self):
         class Divide(torch.nn.Module):
             def forward(self, x, y):
-                return 2 / x, 2.0001 / x[0], y * 2.0001, x * 2
+                return (
+                    2 / x,
+                    2.0001 / x[0],
+                    2 / x + 1,
+                    2.0001 / x[0] - 0.5,
+                    y * 2.0001,
+                    x * 2,
+                )
 
         self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
         torch.set_default_dtype(torch.float32)

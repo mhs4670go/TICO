@@ -98,12 +98,13 @@ class PowTensorScalarVisitor(BasePowVisitor):
 
         args = PowTensorScalarArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
         input = args.input
-        exponent = args.exponent
+        exponent: float | int | torch.Tensor = args.exponent
 
         lhs_dtype = extract_torch_dtype(input)
-        # Circle supports only same dtype between lhs and rhs.
-        if lhs_dtype == torch.float32 and isinstance(exponent, int):
-            exponent = float(exponent)
+        # ATen requires a scalar exponent. Give the Circle constant the
+        # base dtype here, even if the default changed after export.
+        if lhs_dtype == torch.float32:
+            exponent = torch.tensor(exponent, dtype=lhs_dtype)
         if lhs_dtype == torch.int32 or lhs_dtype == torch.int64:
             if isinstance(exponent, float):
                 input = self.cast_to_float(input)  # type: ignore[assignment]

@@ -206,14 +206,13 @@ class CastMixedTypeArgs(PassBase):
                 if isinstance(rhs, (int, float))
                 else None
             )
-            # Python reverse division exports as reciprocal(x) * scalar.
-            # A Python float cannot pin the multiplier dtype if the default
-            # changed. Materialize it once in the relaxed pass just like DIV.
+            # A Python float always takes the current default when tensorized.
+            # Rewriting it to float again cannot pin the dtype. A rank-zero
+            # tensor would also give it the wrong promotion priority.
             use_result_dtype = int_to_float or (
-                node.target == torch.ops.aten.mul.Tensor
-                and isinstance(rhs, (int, float))
-                and lhs_val.dtype.is_floating_point
+                node_dtype_ori.is_floating_point
                 and node_dtype_ori != torch.get_default_dtype()
+                and (isinstance(lhs, (int, float)) or isinstance(rhs, (int, float)))
             )
             type_to_promote = (
                 node_dtype_ori
@@ -237,7 +236,11 @@ class CastMixedTypeArgs(PassBase):
                 elif tensor_overload is not None or use_result_dtype:
                     # A Python number cannot encode an explicit dtype. Wait until
                     # the relaxed pass can introduce a typed tensor constant.
-                    if self.preserve_ep_invariant:
+                    # POW requires a scalar exponent until serialization.
+                    if (
+                        self.preserve_ep_invariant
+                        or node.target == torch.ops.aten.pow.Tensor_Scalar
+                    ):
                         continue
                     # Avoid rounding through the default float dtype. For integers
                     # use to() to retain PyTorch's wraparound on narrowing.

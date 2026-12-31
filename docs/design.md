@@ -222,9 +222,8 @@ and `torch.true_divide` before they become `aten.div.Tensor`.
 PyTorch can export `2 / x` as `reciprocal(x) * 2`. The pass casts integer
 and boolean reciprocal inputs to the exported floating dtype even when the
 default is unchanged. This makes the serializer use that dtype for both the
-constant one and the divisor. If the default changed, `CastMixedTypeArgs`
-materializes the scalar multiplier in the exported dtype during relaxed
-legalization. The reciprocal and multiplication retain their rounding order.
+constant one and the divisor. The multiplication uses the same scalar
+promotion as other arithmetic, preserving the order of rounding.
 
 Some older exporters record an integral result dtype for true division with
 a symbolic size. TICO rejects that metadata because it cannot recover the
@@ -322,6 +321,14 @@ For scalar results such as `x[0] / n` and `torch.div(n, x[0])` with
 across scalar divisions and multiplications, including `n / x[0]` when
 exported as a reciprocal followed by multiplication. Other users keep the
 length-one shape slice.
+
+When floating-point arithmetic combines a tensor with a Python number and
+the result dtype differs from the current default, `CastMixedTypeArgs`
+uses the result metadata for promotion. It keeps the number in the strict
+pass and creates a scalar tensor of the required dtype in the relaxed pass.
+This also preserves rank-zero expressions such as `x[0] / 2 + 1.0`.
+`aten.pow.Tensor_Scalar` requires a Python exponent through legalization,
+so the Circle visitor creates the floating exponent tensor at serialization.
 
 `RemoveRedundantReshapePattern1` removes a leading singleton around a rank-three
 permute and multiplication only when every unchanged tensor multiplier has rank at
