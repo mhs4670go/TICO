@@ -1281,6 +1281,34 @@ additive bias shared across heads. The unrolled layout removes the singleton
 head axis after observing the mask, preserving the exported input shape and
 the query axis even when `Q = 1`. It rejects masks with separate biases per head.
 
+Each LLaMA layer expects matching past key and value tensors shaped
+`(B, num_key_value_heads, past_length, head_dim)`. The batch must match the
+hidden states. Both attention layouts check this before storage quantization,
+including when decode returns only a delta. A zero occupied length does not
+exempt allocated buffers from these checks. A DynamicCache slot can start
+with paired empty lists or flat empty tensors and zero history. An initialized
+static layer must have both rank-four buffers, including the entire physical
+window for static sliding layers. For grouped-query attention, pass
+one cache entry per KV head without repeating it for each query head.
+
+The full model validates the layers selected by `config.num_hidden_layers`
+before updating any HF cache layer or converting the active legacy pairs.
+A legacy pair with only one tensor is invalid. All active layers must have the
+same occupied length because they share a mask and RoPE positions. An absent
+layer counts as empty for reads. With `use_cache=True`, each active layer needs
+a writable slot. A default `DynamicCache()` can create slots on demand. A cache
+with a fixed layer list must already contain them, even on the first write.
+For a non-sliding static layer, the occupied prefix and incoming block must
+fit both the declared capacity and any allocated K/V buffers. A full cache
+can still be read with `use_cache=False`.
+
+Sliding layers can retain fewer keys than their cumulative token count.
+The full model checks that each layer's retained prefix plus the incoming
+tokens matches the shared mask width before writing any layer. An explicit
+additive mask can cover a shorter prefix when all layers agree. Generated
+causal masks use the cumulative length. Standalone attention can continue
+to build a mask from its own retained keys.
+
 LLaMA attention keeps persistent KV-cache storage in the `new_k`/`new_v`
 quantization domains for prefill outputs, decode inputs, and both delta and full
 cache outputs. Attention converts past and current KV tensors independently to
