@@ -1296,6 +1296,25 @@ supply one entry per KV head. Empty HF slots are allowed. Allocated tensors
 still have to match when the occupied length is zero. The full model checks
 the supplied pairs for all active layers before the first cache update.
 
+All active layers must have the same occupied length because they share
+a mask and RoPE positions. An absent layer counts as empty for reads. With
+`use_cache=True`, each active layer needs a writable slot. A default
+`DynamicCache()` can create slots on demand. A cache
+with a fixed layer list must already contain them, even on the first write.
+For a non-sliding static layer, the occupied prefix and incoming block must
+fit both the declared capacity and any allocated K/V buffers. A full cache
+can still be read with `use_cache=False`.
+
+Sliding layers can retain fewer keys than their cumulative token count.
+Older HF `SlidingWindowCache` objects without a layer list define the
+window on the cache itself. The window limits how many tokens the cache
+retains. Prefill can exceed that size, and decode can continue when full.
+The full model checks that each layer's retained prefix plus the incoming
+tokens matches the shared mask width before writing any layer. An explicit
+additive mask can cover a shorter prefix when all layers agree. Generated
+causal masks use the cumulative length. Standalone attention can continue
+to build a mask from its own retained keys.
+
 LLaMA attention keeps persistent KV-cache storage in the `new_k`/`new_v`
 quantization domains for prefill outputs, decode inputs, and both delta and full
 cache outputs. Attention converts past and current KV tensors independently to

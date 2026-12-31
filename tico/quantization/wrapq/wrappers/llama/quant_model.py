@@ -375,46 +375,83 @@ class QuantLlamaModel(QuantModuleBase):
         past_key_values: Optional[Cache | LegacyCache],
         *,
         active_layers: nn.ModuleList,
-        batch_size: int,
         use_cache: bool,
-    ) -> tuple[Optional[Cache], bool]:
+        batch_size: int,
+        query_length: int,
+        attention_mask: Optional[torch.Tensor],
+    ) -> tuple[Optional[Cache], bool, int]:
         """
         Normalize cache input into an HF cache object.
 
         Args:
             past_key_values: Input cache in HF or legacy tuple form.
-            active_layers: Decoder layers executed by this forward pass.
-            batch_size: Batch dimension of the hidden states.
+            active_layers: Decoder layers that will run in this forward pass.
             use_cache: Whether cache should be used in the current forward pass.
+            batch_size: Batch dimension of the hidden states.
+            query_length: Number of tokens in this forward pass.
+            attention_mask: Optional shared keep mask or additive bias.
 
         Returns:
             A tuple of:
                 - normalized cache object or None
                 - whether the output cache should be converted back to legacy form
+                - occupied length shared by the active layers before any update
         """
         if past_key_values is None:
             if use_cache:
-                return self._make_empty_cache(), False
-            return None, False
+                return self._make_empty_cache(), False, 0
+            return None, False, 0
 
-        # Reject malformed buffers in later layers before the first in-place
-        # update or a legacy conversion can change or hide the supplied pairs.
+        # A decoder updates its HF cache in place. Check every active layer before
+        # the first update, including legacy pairs before HF converts them.
+        # A caller-provided additive mask already has its final key width.
+        # Generated causal masks (including those combined with keep masks)
+        # use the cumulative token count, which also determines RoPE positions.
+        mask_width = (
+            attention_mask.size(-1)
+            if attention_mask is not None
+            and not is_binary_attention_mask(attention_mask)
+            else None
+        )
+        common_length = 0
         for idx, layer in enumerate(active_layers):
-            layer_input: Cache | tuple[torch.Tensor, torch.Tensor]
+            layer_input: Optional[Cache | tuple[torch.Tensor, torch.Tensor]]
             if isinstance(past_key_values, Cache):
                 layer_input = past_key_values
             elif idx < len(past_key_values):
                 layer_input = past_key_values[idx]
             else:
-                break
+                layer_input = None
             decoder = cast("QuantLlamaDecoderLayer", layer.wrapped)
             attention = cast("QuantLlamaAttention", decoder.self_attn.wrapped)
-            attention.validate_cache_input(layer_input, batch_size=batch_size)
+            pair = attention.validate_cache_input(layer_input, batch_size=batch_size)
+            length = attention.validate_cache_length(
+                layer_input, pair, append_length=query_length if use_cache else 0
+            )
+            if idx == 0:
+                common_length = length
+                if mask_width is None:
+                    mask_width = length + query_length
+            elif length != common_length:
+                raise ValueError(
+                    f"Llama cache layer {idx} has occupied length {length}, "
+                    f"expected {common_length} to match layer 0."
+                )
+            if isinstance(layer_input, Cache):
+                # A sliding layer can report the same position as a full layer
+                # while retaining fewer keys. Check the prefix attention reads.
+                visible = min(length, pair[0].size(2) if pair is not None else 0)
+                if visible + query_length != mask_width:
+                    raise ValueError(
+                        f"Llama cache layer {idx} needs {visible + query_length} "
+                        f"key positions but the shared mask has width {mask_width}."
+                    )
 
         if isinstance(past_key_values, Cache):
-            return past_key_values, False
+            return past_key_values, False, common_length
 
-        return self._legacy_to_cache(past_key_values[: len(active_layers)]), True
+        active_pairs = past_key_values[: len(active_layers)]
+        return self._legacy_to_cache(active_pairs), True, common_length
 
     def _format_output_cache(
         self,
@@ -585,14 +622,14 @@ class QuantLlamaModel(QuantModuleBase):
             inputs_embeds = self.embed_tokens(input_ids)
 
         active_layers = self.layers[: self.config.num_hidden_layers]
-        cache, return_legacy_cache = self._normalize_past_key_values(
+        cache, return_legacy_cache, past_seen_tokens = self._normalize_past_key_values(
             past_key_values,
             active_layers=active_layers,
-            batch_size=inputs_embeds.size(0),
             use_cache=bool(use_cache),
+            batch_size=inputs_embeds.size(0),
+            query_length=inputs_embeds.size(1),
+            attention_mask=attention_mask,
         )
-
-        past_seen_tokens = self._cache_seq_length(cache)
 
         if cache_position is None:
             cache_position = torch.arange(
@@ -645,6 +682,9 @@ class QuantLlamaModel(QuantModuleBase):
                 use_cache=use_cache,
                 cache_position=cache_position,
                 position_embeddings=position_embeddings,
+                # Reuse the validated prefix instead of synchronizing a device
+                # length again in every attention layer.
+                _validated_cache_length=past_seen_tokens,
                 **flash_attn_kwargs,
             )
 
