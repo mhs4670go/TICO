@@ -314,6 +314,14 @@ For scalar results such as `x[0] / n` and `torch.div(n, x[0])` with
 `n = x.size(0)`, `ConvertSymSizeToCircleShape` shares a rank-zero size
 across the divisions. Other users keep the length-one shape slice.
 
+When floating-point arithmetic combines a tensor with a Python number and
+the result dtype differs from the current default, `CastMixedTypeArgs`
+uses the result metadata for promotion. It keeps the number in the strict
+pass and creates a scalar tensor of the required dtype in the relaxed pass.
+This also preserves rank-zero expressions such as `x[0] / 2 + 1.0`.
+`aten.pow.Tensor_Scalar` requires a Python exponent through legalization,
+so the Circle visitor creates the floating exponent tensor at serialization.
+
 `RemoveRedundantReshapePattern1` removes a leading singleton around a rank-three
 permute and multiplication only when every unchanged tensor multiplier has rank at
 most three. A rank-four multiplier can restore that axis through broadcasting, so

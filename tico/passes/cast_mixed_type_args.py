@@ -200,10 +200,17 @@ class CastMixedTypeArgs(PassBase):
                 if isinstance(rhs, (int, float))
                 else None
             )
-            # The default floating dtype may have changed since export.
+            # A Python float always takes the current default when tensorized.
+            # Rewriting it to float again cannot pin the dtype. A rank-zero
+            # tensor would also give it the wrong promotion priority.
+            use_result_dtype = int_to_float or (
+                node_dtype_ori.is_floating_point
+                and node_dtype_ori != torch.get_default_dtype()
+                and (isinstance(lhs, (int, float)) or isinstance(rhs, (int, float)))
+            )
             type_to_promote = (
                 node_dtype_ori
-                if int_to_float
+                if use_result_dtype
                 else elementwise_dtypes(
                     lhs_val,
                     rhs if tensor_overload is not None else rhs_val,
@@ -220,10 +227,14 @@ class CastMixedTypeArgs(PassBase):
                     replacement = _cast_operand(arg, type_to_promote, consumer=node)
                 elif isinstance(arg, torch.Tensor):
                     replacement = arg.to(type_to_promote)
-                elif tensor_overload is not None or int_to_float:
+                elif tensor_overload is not None or use_result_dtype:
                     # A Python number cannot encode an explicit dtype. Wait until
                     # the relaxed pass can introduce a typed tensor constant.
-                    if self.preserve_ep_invariant:
+                    # POW requires a scalar exponent until serialization.
+                    if (
+                        self.preserve_ep_invariant
+                        or node.target == torch.ops.aten.pow.Tensor_Scalar
+                    ):
                         continue
                     # Avoid rounding through the default float dtype. For integers
                     # use to() to retain PyTorch's wraparound on narrowing.
