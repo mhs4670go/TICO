@@ -22,7 +22,10 @@ from torch.export import export, ExportedProgram
 from tico.config import CompileConfigBase, get_default_config
 from tico.passes.cast_aten_where_arg_type import CastATenWhereArgType
 from tico.passes.cast_clamp_mixed_type_args import CastClampMixedTypeArgs
-from tico.passes.cast_mixed_type_args import CastMixedTypeArgs
+from tico.passes.cast_mixed_type_args import (
+    CastMixedTypeArgs,
+    PreserveTrueDivisionDtype,
+)
 from tico.passes.const_prop_pass import ConstPropPass
 from tico.passes.convert_conv1d_to_conv2d import ConvertConv1dToConv2d
 from tico.passes.convert_conv3d_to_conv2d import ConvertConv3dToConv2d
@@ -234,20 +237,17 @@ def _prepare_exported_program(
     logger.debug("Input ExportedProgram (must be core aten)")
     logger.debug(exported_program)
 
-    # PRE-EDGE PASSES
-    #
-    # Here are the passes that run before to_edge() conversion.
-    # Let's decompose nodes that are not Aten Canonical, which can't be converted to the edge IR.
-    decompose_quantize_op = PassManager(
+    # Retracing can change integer division's result dtype and hide fake
+    # quantization patterns. Preserve both before running decompositions.
+    pre_decomposition = PassManager(
         passes=[
             DecomposeFakeQuantize(),
             DecomposeFakeQuantizeTensorQParams(),
+            PreserveTrueDivisionDtype(),
         ]
     )
-    decompose_quantize_op.run(exported_program)
+    pre_decomposition.run(exported_program)
 
-    # This pass should be run before 'RestoreLinear' and after 'decompose_quantize_op'.
-    # TODO run pass regardless of the orders.
     with (
         SuppressWarning(UserWarning, ".*quantize_per_tensor"),
         SuppressWarning(

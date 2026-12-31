@@ -31,6 +31,28 @@ class SimpleDiv(TestModuleBase):
         return (torch.randn(3, 3), torch.randn(3, 3)), {}
 
 
+class DivWithIntegerInputs(TestModuleBase):
+    def forward(self, x, y):
+        return x / y, x / 2, torch.div(2, x), x + y
+
+    def get_example_inputs(self):
+        x = torch.tensor([[-3], [3]], dtype=torch.int64)
+        y = torch.tensor([2, -4], dtype=torch.int64)
+        return (x, y), {}
+
+
+class DivByDynamicSize(TestModuleBase):
+    def forward(self, x):
+        n = x.size(0)
+        return x[0] / n, torch.div(n, x[0]), x / n, torch.div(n, x)
+
+    def get_example_inputs(self):
+        return (torch.tensor([3.0, 2.0]),), {}
+
+    def get_dynamic_shapes(self):
+        return {"x": {0: torch.export.Dim("n", min=2, max=8)}}
+
+
 class DivWithDifferentDtypeInputs(TestModuleBase):
     def __init__(self):
         super().__init__()

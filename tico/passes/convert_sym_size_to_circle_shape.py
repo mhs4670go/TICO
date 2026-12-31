@@ -19,10 +19,12 @@ if TYPE_CHECKING:
 import torch
 from torch.export import ExportedProgram
 
+from tico.serialize.circle_mapping import extract_shape
 from tico.utils import logging
 from tico.utils.graph import create_node
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
+from tico.utils.utils import set_new_meta_val
 
 
 @trace_graph_diff_on_pass
@@ -84,7 +86,26 @@ class ConvertSymSizeToCircleShape(PassBase):
                     # slice output is 1D tensor of size 1
                     slice_node.meta["val"] = torch.zeros(1, dtype=torch.int32)
 
-                # Replace all uses
+                # A length-one slice would broadcast a scalar quotient to (1,).
+                # Share one rank-zero size on either side of scalar DIV.
+                scalar_divisions = [
+                    user
+                    for user in node.users
+                    if user.target == torch.ops.aten.div.Tensor
+                    and not extract_shape(user)
+                ]
+                if scalar_divisions:
+                    with graph.inserting_after(slice_node):
+                        scalar = create_node(
+                            graph,
+                            torch.ops.aten.reshape.default,
+                            args=(slice_node, []),
+                            origin=node,
+                        )
+                        set_new_meta_val(scalar)
+                    for user in scalar_divisions:
+                        user.replace_input_with(node, scalar)
+
                 node.replace_all_uses_with(slice_node, propagate_meta=False)
                 modified = True
 

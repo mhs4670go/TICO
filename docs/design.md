@@ -188,17 +188,18 @@ patterns. Placeholder order and `graph_signature.input_specs` must remain aligne
 Tensor-producing nodes are expected to carry usable `meta["val"]` shape and dtype
 information before serialization.
 
-### 5.2 Fake-quant decomposition
+### 5.2 Before PyTorch decomposition
 
 Before the normal PyTorch decomposition stage, TICO runs:
 
 ```text
 DecomposeFakeQuantize
 DecomposeFakeQuantizeTensorQParams
+PreserveTrueDivisionDtype
 ```
 
-This exposes quantization behavior in forms that later decomposition, qparam
-propagation, and Circle serialization understand.
+The first two passes expose quantization behavior for later decomposition,
+qparam propagation, and serialization.
 
 The tensor-qparams cachemask variant requires a compile-time constant
 `fake_quant_enabled` flag. The decomposition applies the flag's integer semantics:
@@ -208,6 +209,20 @@ values and do not assign a quantization domain to their inputs or outputs. Tuple
 projections are resolved by index, preserving output order and count. Runtime enable
 flags and live masks from enabled sites are rejected explicitly; export never drops
 a requested mask output. This contract is shared by all model families.
+
+If the default floating dtype changes between export and conversion, PyTorch
+can retrace integer true division in the new default dtype. Before retracing,
+`PreserveTrueDivisionDtype` casts one integer tensor to the exported result
+dtype when no floating or complex tensor determines promotion. The cast runs
+immediately before division so it sees preceding in-place writes through
+aliases. Python scalars and symbolic sizes can appear on either side and
+remain unchanged until legalization. The pass also handles `torch.divide`
+and `torch.true_divide` before they become `aten.div.Tensor`.
+
+Some older exporters record an integral result dtype for true division with
+a symbolic size. TICO rejects that metadata because it cannot recover the
+original floating dtype. Re-export with an explicit cast such as
+`x.float() / x.size(0)` for FLOAT32 division.
 
 ### 5.3 PyTorch decomposition
 
@@ -290,6 +305,14 @@ promotion is made explicit with a cast before ReLU6, including boolean-to-intege
 promotion and promotion introduced only by an inner Clamp. The rewrite uses the
 original result metadata rather than the current default dtype and preserves
 other users of the original input and any shared inner Clamp.
+
+`CastMixedTypeArgs` promotes both operands of true division to the exported
+result dtype before Circle `DIV`, even when both inputs have the same integer
+dtype. Integer `DIV` truncates the quotient, so casting its output would lose
+the fractional part. Other users retain the original input dtypes.
+For scalar results such as `x[0] / n` and `torch.div(n, x[0])` with
+`n = x.size(0)`, `ConvertSymSizeToCircleShape` shares a rank-zero size
+across the divisions. Other users keep the length-one shape slice.
 
 `RemoveRedundantReshapePattern1` removes a leading singleton around a rank-three
 permute and multiplication only when every unchanged tensor multiplier has rank at
