@@ -298,6 +298,37 @@ class TestLlamaHFCache(unittest.TestCase):
         )
         self.assertEqual(int(cache.get_seq_length(1)), 4)
 
+    def test_legacy_sliding_window_is_not_an_append_limit(self):
+        from unittest.mock import Mock
+
+        from transformers.cache_utils import Cache
+
+        attention, _ = self._attention()
+        past = torch.ones(1, 1, 3, 4)
+        # Older HF SlidingWindowCache exposes one flag for all K/V buffers.
+        cache = Mock(spec=Cache, layers=None, is_sliding=True, max_cache_len=3)
+        cache.key_cache = [None, past]
+        cache.value_cache = [None, -past]
+        cache.get_max_length = Mock(return_value=3)
+
+        def normalize(occupied, incoming):
+            cache.get_seq_length.return_value = occupied
+            return attention._normalize_past_key_value(
+                cache, batch_size=1, append_length=incoming
+            )
+
+        self.assertIsNone(normalize(0, 4))
+        torch.testing.assert_close(normalize(3, 1), (past, -past), atol=0, rtol=0)
+
+        cache.max_cache_len = 4
+        with self.assertRaisesRegex(ValueError, "static sliding window of 4"):
+            normalize(3, 1)
+
+        cache.max_cache_len = 3
+        cache.is_sliding = False
+        with self.assertRaisesRegex(ValueError, "capacity 3"):
+            normalize(3, 1)
+
     def test_tuple_dynamic_static_storage_survives_two_decodes(self):
         for profile in ("npu_export", "reference_eval"):
             for dtype in (DType.uint(8), DType.int(16)):

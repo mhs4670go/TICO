@@ -525,7 +525,10 @@ class QuantLlamaAttention(QuantModuleBase):
             if layers is not None and self.layer_idx < len(layers)
             else None
         )
-        sliding = getattr(layer, "is_sliding", False)
+        # Older HF SlidingWindowCache stores both attributes on the cache.
+        # Newer caches can expose a list of flags, one per layer.
+        window_owner = past_key_value if layers is None else layer
+        sliding = getattr(window_owner, "is_sliding", False) is True
         # Rolling layers can have more history than retained keys. A static
         # window still needs its full physical allocation for roll/copy.
         if length < 0 or (length > allocated and (not sliding or pair is None)):
@@ -534,7 +537,7 @@ class QuantLlamaAttention(QuantModuleBase):
                 f"outside its allocation of {allocated}."
             )
         if sliding:
-            window = getattr(layer, "max_cache_len", None)
+            window = getattr(window_owner, "max_cache_len", None)
             if pair is not None and window is not None and allocated != window:
                 raise ValueError(
                     f"Llama cache layer {self.layer_idx} has allocation {allocated} "
