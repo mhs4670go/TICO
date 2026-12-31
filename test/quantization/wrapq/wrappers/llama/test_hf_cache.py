@@ -783,3 +783,103 @@ class TestLlamaHFCache(unittest.TestCase):
                                     atol=0,
                                     rtol=0,
                                 )
+
+    @torch.no_grad()
+    def test_decode_adapter_returns_all_new_kv_across_sliding_eviction(self):
+        from tico.quantization.wrapq.utils.static_export import prepared_static_export
+
+        model, config = self._full_model()
+        adapter = model.as_export_module("decode")
+        config = copy(config)
+        config.sliding_window = 3
+        config.layer_types = ["sliding_attention", "sliding_attention"]
+        # A three-token block exceeds the two keys retained by a dynamic layer.
+        for kind, retained in (("dynamic", 2), ("static", 3)):
+            for length in (1, 3):
+                with self.subTest(kind=kind, length=length):
+                    cache = self._empty_cache(kind, config)
+                    model(
+                        input_ids=torch.tensor([[1, 2, 3, 4]]),
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                    ids = torch.arange(5, 5 + length).unsqueeze(0)
+                    mask = torch.full((1, length, retained + length), -120.0).triu(
+                        diagonal=retained + 1
+                    )
+                    # An ordinary tuple retains every new token at the same RoPE positions.
+                    expected = model(
+                        input_ids=ids,
+                        past_key_values=self._snapshot_hf_buffers(cache),
+                        use_cache=True,
+                        attention_mask=mask,
+                        position_ids=torch.arange(4, 4 + length).unsqueeze(0),
+                    )
+                    with prepared_static_export(adapter, 8):
+                        logits, delta = adapter(
+                            ids, cache, attention_mask=mask, output_attentions=True
+                        )
+                    torch.testing.assert_close(logits, expected.logits, atol=0, rtol=0)
+                    self.assertEqual(len(delta), 2)
+                    for idx, pair in enumerate(expected.past_key_values):
+                        self.assertEqual(int(cache.get_seq_length(idx)), 4 + length)
+                        for new, stored, full in zip(
+                            delta[idx],
+                            (cache.layers[idx].keys, cache.layers[idx].values),
+                            pair,
+                            strict=True,
+                        ):
+                            torch.testing.assert_close(
+                                new, full[:, :, -length:], atol=0, rtol=0
+                            )
+                            torch.testing.assert_close(
+                                stored, full[:, :, -retained:], atol=0, rtol=0
+                            )
+
+    @torch.no_grad()
+    def test_decode_adapter_selects_only_executed_layers(self):
+        from tico.quantization.wrapq.utils.static_export import prepared_static_export
+
+        model, config = self._full_model()
+        cache = self._empty_cache("static", config)
+        model(input_ids=torch.tensor([[1, 2]]), past_key_values=cache, use_cache=True)
+        model.model.wrapped.config.num_hidden_layers = 1
+        # The attention return policy alone must not replace the ordinary model cache.
+        result = model(
+            input_ids=torch.tensor([[3]]),
+            past_key_values=cache,
+            use_cache=True,
+            cache_output_mode="delta",
+        )
+        self.assertIs(result.past_key_values, cache)
+        adapter = model.as_export_module("decode")
+        with prepared_static_export(adapter, 8):
+            _, delta = adapter(torch.tensor([[4]]), cache)
+        self.assertEqual(len(delta), 1)
+        self.assertEqual([int(cache.get_seq_length(i)) for i in (0, 1)], [4, 2])
+        torch.testing.assert_close(
+            delta[0],
+            (cache.layers[0].keys[:, :, 3:4], cache.layers[0].values[:, :, 3:4]),
+            atol=0,
+            rtol=0,
+        )
+
+    @torch.no_grad()
+    def test_exported_decode_adapter_returns_storage_deltas(self):
+        from tico.quantization.wrapq.utils.static_export import prepared_static_export
+
+        model, _ = self._full_model()
+        cache = model(input_ids=torch.tensor([[1, 2]]), use_cache=True).past_key_values
+        past = self._snapshot_hf_buffers(cache)
+        ids = torch.tensor([[3]])
+        expected = model(input_ids=ids, past_key_values=past, use_cache=True)
+        adapter = model.as_export_module("decode")
+        with prepared_static_export(adapter, 8):
+            program = torch.export.export(adapter, (ids, past), strict=False)
+        logits, delta = program.module()(ids, past)
+        expected_delta = tuple(
+            (k[:, :, -1:], v[:, :, -1:]) for k, v in expected.past_key_values
+        )
+        torch.testing.assert_close(
+            (logits, delta), (expected.logits, expected_delta), atol=0, rtol=0
+        )

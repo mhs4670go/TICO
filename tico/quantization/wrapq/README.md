@@ -1321,6 +1321,12 @@ objects append/update S deltas in both cache return modes: `delta` returns the
 new tensors, while `present` returns the updated cache object. Reads use the
 occupied prefix and never write compute-grid values into persistent storage.
 
+The full-model decode adapter returns the storage deltas produced by the
+executed layers. Each K/V tensor covers all input tokens for this call, even
+when a sliding cache retains only the end of the block. Attention updates the
+supplied HF cache once per layer. Ordinary model calls still return the updated
+cache in the caller's format.
+
 Calibration must enable cache generation to observe `new_*` storage outputs.
 `calibration.decode_steps` optionally collects decode activation statistics; zero
 is supported and no decode is needed solely to determine past-cache qparams.

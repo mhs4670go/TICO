@@ -198,75 +198,6 @@ class QuantLlamaModel(QuantModuleBase):
                 f"Failed to create an empty DynamicCache for type={DynamicCache}: {e}"
             ) from e
 
-    def _legacy_cache_seq_length(self, past_key_values: LegacyCache) -> int:
-        """
-        Infer sequence length from a legacy tuple cache.
-
-        Args:
-            past_key_values: Legacy tuple of per-layer key/value tensors.
-
-        Returns:
-            Cached sequence length inferred from the first layer.
-        """
-        if len(past_key_values) == 0:
-            return 0
-
-        first_layer = past_key_values[0]
-        if first_layer is None or len(first_layer) < 2:
-            return 0
-
-        past_k, past_v = first_layer
-        if past_k is None or past_v is None:
-            return 0
-
-        return int(past_k.shape[2])
-
-    def _cache_seq_length(self, cache: Optional[Cache | LegacyCache]) -> int:
-        """
-        Return cached sequence length for either HF Cache or legacy tuple cache.
-
-        Args:
-            cache: Cache object or legacy tuple cache.
-
-        Returns:
-            Cached sequence length. Returns zero when no cache is available.
-        """
-        if cache is None:
-            return 0
-
-        if isinstance(cache, tuple):
-            return self._legacy_cache_seq_length(cache)
-
-        get_seq_length = getattr(cache, "get_seq_length", None)
-        if callable(get_seq_length):
-            try:
-                return int(get_seq_length())
-            except TypeError:
-                try:
-                    return int(get_seq_length(0))
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-        key_cache = getattr(cache, "key_cache", None)
-        if key_cache is not None and len(key_cache) > 0 and key_cache[0] is not None:
-            return int(key_cache[0].shape[2])
-
-        layers = getattr(cache, "layers", None)
-        if layers is not None and len(layers) > 0 and layers[0] is not None:
-            layer0 = layers[0]
-
-            if isinstance(layer0, tuple) and len(layer0) >= 2 and layer0[0] is not None:
-                return int(layer0[0].shape[2])
-
-            for name in ("keys", "key", "k"):
-                t = getattr(layer0, name, None)
-                if t is not None:
-                    return int(t.shape[2])
-
-        return 0
-
     def _legacy_to_cache(self, past_key_values: LegacyCache) -> Cache:
         """
         Convert a legacy tuple cache into an HF cache object.
@@ -592,6 +523,7 @@ class QuantLlamaModel(QuantModuleBase):
         return_dict: Optional[bool] = None,
         cache_position: Optional[torch.Tensor] = None,
         position_embeddings: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        _return_cache_deltas: bool = False,
         **flash_attn_kwargs: Unpack[FlashAttentionKwargs],
     ) -> Union[Tuple, BaseModelOutputWithPast]:
 
@@ -669,6 +601,18 @@ class QuantLlamaModel(QuantModuleBase):
             () if output_attentions else None
         )
 
+        # Attention writes each delta once. A sliding cache can evict part of
+        # the new block, so the decode adapter needs the original layer output.
+        decoder_kwargs = dict(flash_attn_kwargs)
+        cache_deltas: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        if _return_cache_deltas:
+            if not use_cache or return_dict:
+                raise ValueError(
+                    "Decode deltas require use_cache=True and return_dict=False."
+                )
+            decoder_kwargs["cache_output_mode"] = "delta"
+            cache_deltas = []
+
         for decoder_layer in active_layers:
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)  # type: ignore[operator]
@@ -685,10 +629,13 @@ class QuantLlamaModel(QuantModuleBase):
                 # Reuse the validated prefix instead of synchronizing a device
                 # length again in every attention layer.
                 _validated_cache_length=past_seen_tokens,
-                **flash_attn_kwargs,
+                **decoder_kwargs,
             )
 
             hidden_states = layer_outputs[0]
+            if cache_deltas is not None:
+                # Cache is last regardless of optional attention weights.
+                cache_deltas.append(layer_outputs[-1])
 
             if output_attentions:
                 all_self_attns += (layer_outputs[1],)  # type: ignore[operator]
@@ -698,6 +645,10 @@ class QuantLlamaModel(QuantModuleBase):
         # add hidden states from the last decoder layer
         if output_hidden_states:
             all_hidden_states += (hidden_states,)  # type: ignore[operator]
+
+        if cache_deltas is not None:
+            # A block of deltas cannot be reused as the full HF cache.
+            return hidden_states, tuple(cache_deltas)
 
         formatted_cache = self._format_output_cache(
             cache,

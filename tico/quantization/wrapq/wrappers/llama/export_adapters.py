@@ -24,7 +24,12 @@ from tico.quantization.wrapq.utils.static_export import (
 )
 
 if TYPE_CHECKING:
-    from tico.quantization.wrapq.wrappers.llama.quant_model import QuantLlamaModel
+    from transformers.cache_utils import Cache
+
+    from tico.quantization.wrapq.wrappers.llama.quant_model import (
+        LegacyCache,
+        QuantLlamaModel,
+    )
     from tico.quantization.wrapq.wrappers.llama.quant_model_for_causal_lm import (
         QuantLlamaForCausalLM,
     )
@@ -523,13 +528,13 @@ class QuantLlamaForCausalLMDecodeExportAdapter(nn.Module):
     Input contract
     --------------
     - input_ids: (B, S) input token ids
-    - past_key_values: optional list of past key/value tensors, each of shape
-      (B, num_kv_heads, S-1, head_dim) when provided.
+    - past_key_values: per-layer key/value pairs of shape
+      (B, num_kv_heads, past_length, head_dim) or an HF cache in eager mode.
 
     Return contract
     ---------------
-    - Returns a tuple (logits, new_key_values) where logits have (B, S)-shape and
-      new_key_values is a list of KV tensors for the next token.
+    - Logits and one new key/value pair per executed layer. Each tensor has
+      shape (B, num_kv_heads, S, head_dim), independent of cache retention.
     """
 
     def __init__(self, wrapped):
@@ -539,7 +544,7 @@ class QuantLlamaForCausalLMDecodeExportAdapter(nn.Module):
     def forward(
         self,
         input_ids: torch.Tensor,
-        past_key_values: List[Tuple[torch.Tensor, torch.Tensor]],
+        past_key_values: "Cache | LegacyCache | List[Tuple[torch.Tensor, torch.Tensor]]",
         **kwargs,
     ):
         text_model = self.wrapped.model.wrapped
@@ -547,29 +552,12 @@ class QuantLlamaForCausalLMDecodeExportAdapter(nn.Module):
             raise ValueError(
                 "Full LLaMA export requires prepared_static_export(adapter, max_seq_len)."
             )
-        outputs = self.wrapped(
+        logits, deltas = self.wrapped(
             input_ids=input_ids,
             past_key_values=past_key_values,
             use_cache=True,
-            return_dict=True,
-            cache_output_mode="delta",
+            return_dict=False,
+            _return_cache_deltas=True,
             **kwargs,
         )
-
-        logits = outputs.logits
-        cache = outputs.past_key_values
-        # The model updates the complete persistent cache. Select the delta at
-        # this export boundary without resetting or rewriting its HF layers.
-        if isinstance(cache, (tuple, list)):
-            full_cache = cache
-            cache_length = full_cache[0][0].size(2)
-        else:
-            full_cache = text_model._cache_to_legacy(cache)
-            cache_length = text_model._cache_seq_length(cache)
-        start = cache_length - input_ids.size(1)
-        new_key_values = tuple(
-            (key[:, :, start:cache_length, :], value[:, :, start:cache_length, :])
-            for key, value in full_cache
-        )
-
-        return (logits, new_key_values)
+        return logits, deltas
