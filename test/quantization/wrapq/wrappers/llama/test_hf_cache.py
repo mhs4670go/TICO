@@ -25,7 +25,13 @@ from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.utils.version import has_transformers_for
 from tico.quantization.wrapq.wrappers.llama.quant_attention import QuantLlamaAttention
 
+from transformers import cache_utils
+
 from test.quantization.quant_spec_helpers import make_affine_ptq_config
+
+_HAS_CACHE_LAYERS = hasattr(cache_utils, "DynamicLayer") and hasattr(
+    cache_utils, "StaticLayer"
+)
 
 
 @unittest.skipUnless(has_transformers_for("llama"), "requires Transformers Llama")
@@ -530,6 +536,35 @@ class TestLlamaHFCache(unittest.TestCase):
         self.assertEqual(len(cache.layers), 2)
         self.assertEqual([int(cache.get_seq_length(i)) for i in (0, 1)], [2, 2])
         torch.testing.assert_close(result.logits, expected.logits, atol=0, rtol=0)
+
+    @unittest.skipUnless(_HAS_CACHE_LAYERS, "requires HF cache layers")
+    def test_prefill_with_early_initialized_dynamic_layers(self):
+        from transformers.cache_utils import Cache, DynamicLayer, StaticLayer
+
+        model, _ = self._full_model()
+        tokens = torch.tensor([[1, 2]])
+        expected = model(input_ids=tokens, use_cache=False).logits
+        for second in (DynamicLayer(), StaticLayer(max_cache_len=8)):
+            with self.subTest(second=type(second).__name__):
+                cache = Cache(layers=[DynamicLayer(), second])
+                cache.early_initialization(1, 1, 4, torch.float32, torch.device("cpu"))
+                result = model(input_ids=tokens, past_key_values=cache, use_cache=True)
+                torch.testing.assert_close(result.logits, expected, atol=0, rtol=0)
+                self.assertEqual([int(cache.get_seq_length(i)) for i in (0, 1)], [2, 2])
+
+    @unittest.skipUnless(_HAS_CACHE_LAYERS, "requires HF cache layers")
+    def test_dynamic_cache_checks_static_layer_before_any_update(self):
+        from transformers.cache_utils import DynamicCache, StaticLayer
+
+        model, config = self._full_model()
+        cache = DynamicCache(config=config)
+        cache.layers[1] = StaticLayer(max_cache_len=1)
+        with self.assertRaisesRegex(ValueError, "layer 1.*capacity 1"):
+            model(
+                input_ids=torch.tensor([[1, 2]]), past_key_values=cache, use_cache=True
+            )
+        for layer in cache.layers:
+            self.assertFalse(layer.is_initialized)
 
     def test_full_model_rejects_invalid_later_layer_before_any_update(self):
         model, config = self._full_model()

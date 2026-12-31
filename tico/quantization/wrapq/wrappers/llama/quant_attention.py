@@ -18,7 +18,8 @@ from typing import cast, Literal, Optional, Tuple, TYPE_CHECKING
 import torch
 import torch.nn as nn
 
-from transformers.cache_utils import Cache, DynamicCache
+from transformers import cache_utils
+from transformers.cache_utils import Cache
 
 if TYPE_CHECKING:
     from transformers.models.llama.modeling_llama import LlamaAttention
@@ -53,6 +54,16 @@ from tico.quantization.wrapq.wrappers.registry import try_register
 
 CacheOutputMode = Literal["present", "delta"]
 LayerKV = Tuple[torch.Tensor, torch.Tensor]
+
+
+def _is_dynamic_cache_layer(cache: Cache, layer_idx: int) -> bool:
+    """A single HF cache can contain both dynamic and static layers."""
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        # Older Transformers versions store K/V directly on the cache.
+        return isinstance(cache, cache_utils.DynamicCache)
+    dynamic_layer = getattr(cache_utils, "DynamicLayer", ())
+    return layer_idx < len(layers) and isinstance(layers[layer_idx], dynamic_layer)
 
 
 def _clone_projection_with_scale(module: nn.Module, scale: torch.Tensor) -> nn.Module:
@@ -457,10 +468,10 @@ class QuantLlamaAttention(QuantModuleBase):
             if pair is None:
                 return None
             past_k, past_v = pair
-            # DynamicCache represents reserved slots with paired empty lists
+            # Dynamic layers represent reserved slots with paired empty lists
             # (older HF) or flat tensors. The length check below still requires
             # zero history. Static allocations must always pass the shape check.
-            if isinstance(past_key_value, DynamicCache) and (
+            if _is_dynamic_cache_layer(past_key_value, self.layer_idx) and (
                 (
                     isinstance(past_k, list)
                     and isinstance(past_v, list)
@@ -560,7 +571,7 @@ class QuantLlamaAttention(QuantModuleBase):
 
         # A lazily initialized StaticCache has a capacity even before its first
         # allocation. HF can advance the length counter before a write fails.
-        if isinstance(past_key_value, DynamicCache):
+        if _is_dynamic_cache_layer(past_key_value, self.layer_idx):
             return length
         get_limit = getattr(past_key_value, "get_max_length", None)
         if get_limit is None:

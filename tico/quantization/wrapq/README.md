@@ -1285,8 +1285,11 @@ Each LLaMA layer expects matching past key and value tensors shaped
 `(B, num_key_value_heads, past_length, head_dim)`. The batch must match the
 hidden states. Both attention layouts check this before storage quantization,
 including when decode returns only a delta. A zero occupied length does not
-exempt allocated buffers from these checks. A DynamicCache slot can start
-with paired empty lists or flat empty tensors and zero history. An initialized
+exempt allocated buffers from these checks. In HF caches with a layer list,
+each layer determines its own storage and capacity checks. A dynamic layer
+can start with paired empty lists or flat empty tensors and zero history,
+including after `Cache.early_initialization()`. Older HF versions without
+a layer list use the `DynamicCache` type for this check. An initialized
 static layer must have both rank-four buffers, including the entire physical
 window for static sliding layers. For grouped-query attention, pass
 one cache entry per KV head without repeating it for each query head.
