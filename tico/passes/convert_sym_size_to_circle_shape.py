@@ -86,15 +86,16 @@ class ConvertSymSizeToCircleShape(PassBase):
                     # slice output is 1D tensor of size 1
                     slice_node.meta["val"] = torch.zeros(1, dtype=torch.int32)
 
-                # A length-one slice would broadcast a scalar quotient to (1,).
-                # Share one rank-zero size on either side of scalar DIV.
-                scalar_divisions = [
+                # A length-one slice would broadcast a scalar result to (1,).
+                # Reverse division can reach us as reciprocal(x) * size.
+                scalar_users = [
                     user
                     for user in node.users
-                    if user.target == torch.ops.aten.div.Tensor
+                    if user.target
+                    in (torch.ops.aten.div.Tensor, torch.ops.aten.mul.Tensor)
                     and not extract_shape(user)
                 ]
-                if scalar_divisions:
+                if scalar_users:
                     with graph.inserting_after(slice_node):
                         scalar = create_node(
                             graph,
@@ -103,7 +104,7 @@ class ConvertSymSizeToCircleShape(PassBase):
                             origin=node,
                         )
                         set_new_meta_val(scalar)
-                    for user in scalar_divisions:
+                    for user in scalar_users:
                         user.replace_input_with(node, scalar)
 
                 node.replace_all_uses_with(slice_node, propagate_meta=False)

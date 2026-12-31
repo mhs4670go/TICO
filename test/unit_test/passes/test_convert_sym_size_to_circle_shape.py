@@ -28,19 +28,21 @@ class ConvertSymSizeToCircleShapeTest(unittest.TestCase):
             model, (x,), dynamic_shapes=model.get_dynamic_shapes()
         )
 
-    def test_only_scalar_divisions_share_a_scalar_size(self):
+    def test_only_scalar_results_share_a_scalar_size(self):
         ep = self._export(torch.tensor([3.0, 2.0])).run_decompositions()
         transform = ConvertSymSizeToCircleShape()
         self.assertTrue(transform.call(ep).modified)
         self.assertFalse(transform.call(ep).modified)
         output = next(n for n in ep.graph.nodes if n.op == "output")
-        first, reverse, vector, reverse_vector = output.args[0]
+        first, reverse, vector, reverse_vector, scaled, scaled_vector = output.args[0]
         size = vector.args[1]
         self.assertIs(reverse_vector.args[0], size)
+        self.assertIn(size, scaled_vector.args)
         self.assertEqual(size.target, torch.ops.aten.slice.Tensor)
         self.assertEqual(size.meta["val"].shape, (1,))
         scalar = first.args[1]
         self.assertIs(reverse.args[0], scalar)
+        self.assertIn(scalar, scaled.args)
         self.assertEqual(scalar.target, torch.ops.aten.reshape.default)
         self.assertEqual(scalar.args, (size, []))
         self.assertEqual(scalar.meta["val"].shape, ())

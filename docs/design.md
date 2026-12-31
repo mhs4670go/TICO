@@ -219,6 +219,13 @@ aliases. Python scalars and symbolic sizes can appear on either side and
 remain unchanged until legalization. The pass also handles `torch.divide`
 and `torch.true_divide` before they become `aten.div.Tensor`.
 
+PyTorch can export `2 / x` as `reciprocal(x) * 2`. The pass casts integer
+and boolean reciprocal inputs to the exported floating dtype even when the
+default is unchanged. This makes the serializer use that dtype for both the
+constant one and the divisor. If the default changed, `CastMixedTypeArgs`
+materializes the scalar multiplier in the exported dtype during relaxed
+legalization. The reciprocal and multiplication retain their rounding order.
+
 Some older exporters record an integral result dtype for true division with
 a symbolic size. TICO rejects that metadata because it cannot recover the
 original floating dtype. Re-export with an explicit cast such as
@@ -312,7 +319,9 @@ dtype. Integer `DIV` truncates the quotient, so casting its output would lose
 the fractional part. Other users retain the original input dtypes.
 For scalar results such as `x[0] / n` and `torch.div(n, x[0])` with
 `n = x.size(0)`, `ConvertSymSizeToCircleShape` shares a rank-zero size
-across the divisions. Other users keep the length-one shape slice.
+across scalar divisions and multiplications, including `n / x[0]` when
+exported as a reciprocal followed by multiplication. Other users keep the
+length-one shape slice.
 
 `RemoveRedundantReshapePattern1` removes a leading singleton around a rank-three
 permute and multiplication only when every unchanged tensor multiplier has rank at

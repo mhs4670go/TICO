@@ -107,7 +107,9 @@ class PreserveTrueDivisionDtype(PassBase):
     For operands without a floating or complex tensor, retracing can use
     a different default dtype. Cast one tensor at its use and leave Python
     scalars and symbolic sizes on either side for later legalization.
-    Rounded division uses different overloads.
+    Integer reciprocal always needs a floating operand because its serializer
+    builds both DIV inputs from the operand dtype. Rounded division uses
+    different overloads.
     """
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
@@ -117,13 +119,17 @@ class PreserveTrueDivisionDtype(PassBase):
             torch.ops.aten.div.Tensor,
             torch.ops.aten.divide.Tensor,
             torch.ops.aten.true_divide.Tensor,
+            torch.ops.aten.reciprocal.default,
         ):
             for node in graph.find_nodes(op="call_function", target=target):
                 result = node.meta.get("val")
                 if not isinstance(result, torch.Tensor):
                     continue
                 _check_true_division_dtype(node, result.dtype)
-                if result.dtype == torch.get_default_dtype() or result.is_complex():
+                if result.is_complex() or (
+                    target != torch.ops.aten.reciprocal.default
+                    and result.dtype == torch.get_default_dtype()
+                ):
                     continue
                 tensors = [
                     arg
@@ -200,10 +206,18 @@ class CastMixedTypeArgs(PassBase):
                 if isinstance(rhs, (int, float))
                 else None
             )
-            # The default floating dtype may have changed since export.
+            # Python reverse division exports as reciprocal(x) * scalar.
+            # A Python float cannot pin the multiplier dtype if the default
+            # changed. Materialize it once in the relaxed pass just like DIV.
+            use_result_dtype = int_to_float or (
+                node.target == torch.ops.aten.mul.Tensor
+                and isinstance(rhs, (int, float))
+                and lhs_val.dtype.is_floating_point
+                and node_dtype_ori != torch.get_default_dtype()
+            )
             type_to_promote = (
                 node_dtype_ori
-                if int_to_float
+                if use_result_dtype
                 else elementwise_dtypes(
                     lhs_val,
                     rhs if tensor_overload is not None else rhs_val,
@@ -220,7 +234,7 @@ class CastMixedTypeArgs(PassBase):
                     replacement = _cast_operand(arg, type_to_promote, consumer=node)
                 elif isinstance(arg, torch.Tensor):
                     replacement = arg.to(type_to_promote)
-                elif tensor_overload is not None or int_to_float:
+                elif tensor_overload is not None or use_result_dtype:
                     # A Python number cannot encode an explicit dtype. Wait until
                     # the relaxed pass can introduce a typed tensor constant.
                     if self.preserve_ep_invariant:

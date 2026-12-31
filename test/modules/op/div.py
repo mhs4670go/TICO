@@ -44,7 +44,7 @@ class DivWithIntegerInputs(TestModuleBase):
 class DivByDynamicSize(TestModuleBase):
     def forward(self, x):
         n = x.size(0)
-        return x[0] / n, torch.div(n, x[0]), x / n, torch.div(n, x)
+        return x[0] / n, torch.div(n, x[0]), x / n, torch.div(n, x), n / x[0], n / x
 
     def get_example_inputs(self):
         return (torch.tensor([3.0, 2.0]),), {}

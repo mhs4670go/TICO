@@ -278,13 +278,59 @@ class CastMixedTypeArgsTest(unittest.TestCase):
         self.assertFalse(preserve.call(ep).modified)
         torch.testing.assert_close(ep.module()(*args), expected, atol=0, rtol=0)
 
+    def test_reciprocal_casts_only_integral_inputs(self):
+        class Reciprocal(torch.nn.Module):
+            def forward(self, x, y):
+                return x.reciprocal(), torch.reciprocal(y), x
+
+        model = Reciprocal().eval()
+        for dtype in (torch.int32, torch.bool):
+            with self.subTest(dtype=dtype):
+                args = (torch.tensor([0, -3], dtype=dtype), torch.tensor([2.0, 4.0]))
+                ep = torch.export.export(model, args)
+                preserve = PreserveTrueDivisionDtype()
+                self.assertTrue(preserve.call(ep).modified)
+                self.assertFalse(preserve.call(ep).modified)
+                ep.validate()
+                x, y = (n for n in ep.graph.nodes if n.op == "placeholder")
+                output = next(n for n in ep.graph.nodes if n.op == "output")
+                reciprocal, floating, shared = output.args[0]
+                cast = reciprocal.args[0]
+                self.assertEqual(cast.target, torch.ops.aten._to_copy.default)
+                self.assertEqual(cast.args, (x,))
+                self.assertEqual(cast.meta["val"].dtype, reciprocal.meta["val"].dtype)
+                self.assertEqual(floating.args, (y,))
+                self.assertIs(shared, x)
+                torch.testing.assert_close(
+                    ep.module()(*args), model(*args), atol=0, rtol=0
+                )
+
+    def test_reverse_division_preserves_scalar_multipliers(self):
+        class Divide(torch.nn.Module):
+            def forward(self, x, y):
+                return 2 / x, 2.0001 / x[0], y * 2.0001, x * 2
+
+        self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
+        torch.set_default_dtype(torch.float32)
+        model = Divide().eval()
+        args = (torch.tensor([4, 0, -3]), torch.tensor(0.5))
+        expected = model(*args)
+        for dtype in (torch.float64, torch.float16):
+            with self.subTest(default=dtype):
+                torch.set_default_dtype(torch.float32)
+                ep = torch.export.export(model, args)
+                torch.set_default_dtype(dtype)
+                converted = tico.convert_from_exported_program(ep)
+                actual = tuple(torch.from_numpy(v) for v in converted(*args))
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_true_division_reads_alias_after_in_place_update(self):
         class Divide(torch.nn.Module):
             def forward(self, x, divisor):
                 base = x.clone()
                 view = base.view(-1)
                 base.add_(2)
-                return view / divisor, view / 2, torch.div(2, view)
+                return view / divisor, view / 2, torch.div(2, view), 2 / view
 
         self.addCleanup(torch.set_default_dtype, torch.get_default_dtype())
         torch.set_default_dtype(torch.float32)

@@ -29,6 +29,14 @@ class SimpleReciprocal2(TestModuleBase):
         return (torch.randn(3, 3),), {}
 
 
+class SimpleReciprocalInteger(TestModuleBase):
+    def forward(self, x):
+        return torch.reciprocal(x), 2 / x, x + x
+
+    def get_example_inputs(self):
+        return (torch.tensor([-3, 0, 4], dtype=torch.int32),), {}
+
+
 class SimpleReciprocalOperator(TestModuleBase):
     def __init__(self):
         super().__init__()
