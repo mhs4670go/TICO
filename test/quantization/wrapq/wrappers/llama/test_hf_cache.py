@@ -785,6 +785,38 @@ class TestLlamaHFCache(unittest.TestCase):
                                 )
 
     @torch.no_grad()
+    def test_decode_adapter_returns_one_token_on_first_sliding_eviction(self):
+        from tico.quantization.wrapq.utils.static_export import prepared_static_export
+
+        model, config = self._full_model()
+        adapter = model.as_export_module("decode")
+        config = copy(config)
+        config.sliding_window = 3
+        # Both layers can still use the same causal mask. Only layer 1 rolls
+        # on this decode, so layer 0's length cannot index both buffers.
+        config.layer_types = ["full_attention", "sliding_attention"]
+        for kind, past_len in (("dynamic", 2), ("static", 3)):
+            with self.subTest(kind=kind):
+                cache = self._empty_cache(kind, config)
+                prefix = torch.arange(1, past_len + 1).unsqueeze(0)
+                model(input_ids=prefix, past_key_values=cache, use_cache=True)
+                token = torch.tensor([[4]])
+                with prepared_static_export(adapter, 8):
+                    _, delta = adapter(token, cache)
+
+                self.assertEqual(len(delta), 2)
+                for idx, end in enumerate((past_len + 1, past_len)):
+                    self.assertEqual(int(cache.get_seq_length(idx)), past_len + 1)
+                    layer = cache.layers[idx]
+                    for new, stored in zip(
+                        delta[idx], (layer.keys, layer.values), strict=True
+                    ):
+                        self.assertEqual(new.shape, (1, 1, 1, 4))
+                        torch.testing.assert_close(
+                            new, stored[:, :, end - 1 : end], atol=0, rtol=0
+                        )
+
+    @torch.no_grad()
     def test_decode_adapter_returns_all_new_kv_across_sliding_eviction(self):
         from tico.quantization.wrapq.utils.static_export import prepared_static_export
 
